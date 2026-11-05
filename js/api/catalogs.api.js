@@ -1,16 +1,17 @@
 import {
   getAppConfigCollectionName,
   getCatalogsDocumentId,
-} from "../config.js";
+} from "../config.js?v=20261009.1";
 
 import {
+  callFunction,
   db,
   doc,
   getDoc,
   normalizeTimestamps,
   serverTimestamp,
   setDoc,
-} from "../firebase.client.js";
+} from "../firebase.client.js?v=20261009.1";
 
 import {
   isPlainObject,
@@ -114,8 +115,6 @@ function normalizeTeacher(item = {}, index = 0) {
   const nombre = toStringSafe(item.nombre || item.name);
   if (!nombre) return null;
 
-  const orden = Number(item.orden);
-
   return {
     id,
     nombre,
@@ -125,7 +124,6 @@ function normalizeTeacher(item = {}, index = 0) {
       item.activo === undefined || item.activo === null
         ? true
         : Boolean(item.activo),
-    orden: Number.isFinite(orden) ? orden : index + 1,
   };
 }
 
@@ -141,11 +139,7 @@ function normalizeTeachers(values = []) {
       seen.add(key);
       return true;
     })
-    .sort((a, b) => {
-      const orderDiff = (a.orden || 999999) - (b.orden || 999999);
-      if (orderDiff !== 0) return orderDiff;
-      return a.nombre.localeCompare(b.nombre, "es", { sensitivity: "base" });
-    });
+    .sort((a, b) => a.nombre.localeCompare(b.nombre, "es", { sensitivity: "base" }));
 }
 
 function normalizeCatalogsDocument(data = {}) {
@@ -187,19 +181,23 @@ export async function getCatalogs() {
     );
   }
 
-  return normalizeCatalogsDocument(snapshot.data());
+  const directory = await callFunction('resolveHubStaffAccess', {operation:'directory'}, {timeout:60000});
+  if (!Array.isArray(directory?.docentes)) throw createCatalogsError('No se pudo verificar el directorio de Docentes HUB.');
+  return normalizeCatalogsDocument({...snapshot.data(), docentes:directory.docentes});
 }
 
 export async function saveCatalogs(input = {}) {
   const normalized = normalizeCatalogsDocument(input);
   const ref = doc(db, APP_CONFIG_COLLECTION, CATALOGS_DOCUMENT_ID);
 
+  const {docentes, ...editableCatalogs} = normalized;
   await setDoc(
     ref,
     {
-      ...normalized,
+      ...editableCatalogs,
       updatedAt: serverTimestamp(),
-    }
+    },
+    {merge:true}
   );
 
   return normalized;

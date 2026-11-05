@@ -1,12 +1,16 @@
-﻿// js/views/editor.view.js
+import { DIAGNOSIS_FIELDS, diagnosisForStudent, renderDiagnosis } from "../utils/initial-diagnosis.js?v=20261101.1";
+// js/views/editor.view.js
 
-import { CONFIG, canUseGroupBitacoras } from "../config.js";
+import { CONFIG, canUseGroupBitacoras } from "../config.js?v=20261009.1";
 import { canViewStudent, resolveUserAccess } from "../authz.js";
 import {
   getState,
   getSelectedStudentId,
   getSelectedStudentBitacoras,
   getCurrentDraft,
+  getSlice,
+  getStudentById as getCachedStudentById,
+  getSelectedStudentIds,
   getAllStudents,
   setCurrentView,
   setAppError,
@@ -14,29 +18,32 @@ import {
   setAppSaving,
   setBitacorasLoading,
   setBitacorasForStudent,
-  addBitacoraForStudent,
+  addBitacoraForStudents,
   removeBitacoraForStudent,
+  updateStudentProfile,
   updateDraft,
   resetDraft,
   setUploadQueue,
   setUploading,
   addUploadedFiles,
   clearUploads,
-} from "../state.js";
+} from "../state.js?v=20261101.1";
 
 import {
   getBitacorasByStudentIds,
   createBitacora,
   updateBitacora,
   deleteBitacora,
-} from "../api/bitacoras.api.js?v=20260713.2";
+} from "../api/bitacoras.api.js?v=20261026.1";
+
+import { getStudentProfile } from "../api/students.api.js?v=20261010.1";
 
 import {
   getCatalogs,
   getEmptyCatalogs,
-} from "../api/catalogs.api.js";
+} from "../api/catalogs.api.js?v=20261029.1";
 
-import { uploadFileResumable } from "../firebase.client.js";
+import { uploadFileResumable } from "../firebase.client.js?v=20261009.1";
 import {
   showSuccess,
   showLoadingToast,
@@ -76,6 +83,11 @@ import {
   toStringSafe,
 } from "../utils/shared.js";
 import { applyAutomaticCategoriesFromWorks } from "../utils/bitacoras.js";
+import {
+  bitacoraMatchesStudentProcess,
+  getBitacoraParticipantIds,
+  isGroupBitacora,
+} from "../utils/bitacora-coverage.js?v=20260731.2";
 
 let viewRoot = null;
 let unsubscribeView = null;
@@ -84,6 +96,7 @@ let currentSubscribe = null;
 let currentEditorStudentKey = null;
 let currentEditorMode = CONFIG?.modes?.individual || "individual";
 let currentEditorProcessKey = "";
+let pendingIndividualProcessChoice = false;
 // Marca si el usuario ya intervino manualmente el campo Docentes (agrego/quito).
 // Mientras sea false y el campo este vacio, se inyecta el docente sugerido del proceso.
 let docentesTouched = false;
@@ -94,11 +107,20 @@ let catalogsLoadAttempted = false;
 let draftInputDebounceTimer = null;
 let groupSearchDebounceTimer = null;
 let currentEditingBitacoraId = "";
+let currentEditingUpdatedAt = 0;
 let currentHistorySearchQuery = "";
+let showAllHistoryProcesses = true;
 let lastSaveNotice = "";
+let historySearchDebounceTimer = null;
+let activeAudioRecorder = null;
+let activeAudioStream = null;
+let activeAudioChunks = [];
+let activeAudioSeconds = 0;
+let activeAudioTimer = null;
 
 const DRAFT_INPUT_DEBOUNCE_MS = 220;
 const GROUP_SEARCH_DEBOUNCE_MS = 100;
+const HISTORY_SEARCH_DEBOUNCE_MS = 120;
 const RECENT_PICKERS_KEY = "bitacoras_recent_pickers_v1";
 const RECENT_PICKERS_LIMIT = 12;
 // Maximo de opciones que se pintan a la vez en el panel del picker. Evita que
@@ -140,8 +162,10 @@ export async function beforeEnter({ payload, navigateTo } = {}) {
   const access = resolveUserAccess(state?.auth?.user);
   const requestedStudentRef = resolveStudentRefFromPayload(payload);
   const requestedMode = getRequestedModeFromPayload(payload);
+  pendingIndividualProcessChoice = !getRequestedBitacoraIdFromPayload(payload) &&
+    requestedMode !== CONFIG.modes.group;
   const requestedProcessRef = getRequestedProcessFromPayload(payload);
-  const student = getStudentFromState(state, requestedStudentRef);
+  let student = getStudentFromState(state, requestedStudentRef);
 
   if (!student || !canViewStudent(state?.auth?.user, getStudentIdentity(student))) {
     setAppError("No hay un estudiante seleccionado.");
@@ -151,12 +175,30 @@ export async function beforeEnter({ payload, navigateTo } = {}) {
     return;
   }
 
+  if (pendingIndividualProcessChoice) {
+    try {
+      const profile = await getStudentProfile(getStudentIdentity(student));
+      if (profile) {
+        updateStudentProfile(profile);
+        student = getStudentFromState(getState(), requestedStudentRef) || profile;
+      }
+    } catch (error) {
+      console.warn("No se pudo actualizar la lista de procesos del estudiante:", error);
+    }
+  }
+
   currentEditorStudentKey = getStudentIdentity(student);
   currentEditorProcessKey =
     resolveStudentProcess(student, requestedProcessRef)?.processKey || "";
 
   await ensureCatalogsLoaded();
   await ensureBitacorasLoaded(student);
+
+  const requestedBitacoraId = getRequestedBitacoraIdFromPayload(payload);
+  if (requestedBitacoraId) {
+    prepareBitacoraForEditing(student, requestedBitacoraId);
+    return;
+  }
 
   const draft = getCurrentDraft();
 
@@ -173,12 +215,32 @@ export async function beforeEnter({ payload, navigateTo } = {}) {
       draft,
       student,
       mode: requestedMode,
-      allStudents: getAllStudentsFromState(getState()),
+      allStudents: getAllStudents(),
     });
 
     updateDraft(nextDraft);
     currentEditorMode = nextDraft.mode;
   }
+
+  await ensureGroupDraftStudentsLoaded(getCurrentDraft());
+}
+
+// Las tarjetas de búsqueda son resumidas para mantener la app rápida. En una
+// grupal resolvemos sólo los integrantes elegidos para mostrar sus procesos.
+async function ensureGroupDraftStudentsLoaded(draft = {}) {
+  if (getAllowedMode(draft?.mode) !== CONFIG.modes.group) return;
+
+  const studentIds = normalizeStudentIds(draft?.studentIds || []);
+  await Promise.all(
+    studentIds.map(async (studentId) => {
+      try {
+        const profile = await getStudentProfile(studentId);
+        if (profile) updateStudentProfile(profile);
+      } catch (error) {
+        console.warn("No se pudo resolver integrante de la grupal:", studentId, error);
+      }
+    })
+  );
 }
 
 export async function render({
@@ -216,6 +278,43 @@ export async function render({
   const draft = getDraftForContext(student);
   currentEditorMode = draft.mode || CONFIG.modes.individual;
 
+  const processes = normalizeStudentProcesses(student);
+  if (pendingIndividualProcessChoice && currentEditorMode === CONFIG.modes.individual && processes.length > 1) {
+    root.innerHTML = `<section class="card" aria-labelledby="new-log-process-title">
+      <h2 id="new-log-process-title" tabindex="-1">¿En qué proceso quieres crear la bitácora?</h2>
+      <p>${escapeHtml(getStudentName(student))}</p>
+      <div class="field">
+        <label class="field__label" for="new-log-process">Proceso</label>
+        <select class="field__input" id="new-log-process">
+          <option value="">Selecciona un proceso</option>
+          ${processes.map(process => `<option value="${escapeHtml(process.processKey)}">${escapeHtml(process.label || process.detalle || process.programa || process.arte || "Proceso")}</option>`).join("")}
+        </select>
+      </div>
+      <button type="button" class="btn btn--primary" data-process-continue disabled>Continuar</button>
+      <button type="button" class="btn btn--secondary" data-process-cancel>Volver</button>
+    </section>`;
+    const select = root.querySelector("#new-log-process");
+    const continueButton = root.querySelector("[data-process-continue]");
+    select.addEventListener("change", () => { continueButton.disabled = !select.value; });
+    continueButton.addEventListener("click", async () => {
+      if (!processes.some(process => process.processKey === select.value)) return;
+      continueButton.disabled = true;
+      pendingIndividualProcessChoice = false;
+      currentEditorProcessKey = select.value;
+      if (getCurrentDraft()?.processKey !== select.value) {
+        resetDraftForContext({ mode: CONFIG.modes.individual, student });
+      }
+      await render({ root, state: getState(), config: safeConfig, navigateTo, subscribe,
+        payload: { ...payload, processKey: select.value } });
+    });
+    root.querySelector("[data-process-cancel]").addEventListener("click", () => {
+      pendingIndividualProcessChoice = false;
+      currentNavigateTo?.(CONFIG.routes.profile, { studentId: getStudentIdentity(student), id: getStudentIdentity(student) });
+    });
+    root.querySelector("#new-log-process-title").focus();
+    return;
+  }
+  pendingIndividualProcessChoice = false;
   const bitacoras = getBitacorasFromState(student);
 
   root.innerHTML = buildMusicalaEditorMarkup({
@@ -264,7 +363,7 @@ function setupSubscription(config, preferredStudentRef = null) {
 
   if (typeof currentSubscribe !== "function") return;
 
-  unsubscribeView = currentSubscribe((nextState) => {
+  unsubscribeView = currentSubscribe((nextState, change) => {
     if (!viewRoot || !viewRoot.isConnected) return;
 
     const state = nextState || getState();
@@ -280,7 +379,7 @@ function setupSubscription(config, preferredStudentRef = null) {
     }
 
     currentEditorStudentKey = getStudentIdentity(student);
-    renderReactiveBlocks(state, config, currentEditorStudentKey);
+    renderReactiveBlocks(state, config, currentEditorStudentKey, { draftOnly: change?.type === "draft" });
   });
 }
 
@@ -343,17 +442,17 @@ function buildEditorMarkup({
         <div class="view-header__actions">
           <button
             type="button"
-            class="btn btn--ghost"
+            class="btn btn--ghost btn--sm"
             id="editor-back-search-btn"
           >
-            Volver a busqueda
+            ← Volver
           </button>
           <button
             type="button"
-            class="btn btn--secondary"
+            class="btn btn--ghost btn--sm"
             id="editor-open-profile-btn"
           >
-            Ver perfil
+            👤 Ver perfil
           </button>
         </div>
       </header>
@@ -404,6 +503,7 @@ function buildEditorMarkup({
             </header>
 
             <form id="bitacora-form" class="bitacora-form" novalidate>
+              <div id="initial-diagnosis-form"></div>
               <div class="form-grid form-grid--modes">
                 <fieldset class="field field--radio-group">
                   <legend class="field__label">Tipo de bitacora</legend>
@@ -528,7 +628,7 @@ function buildEditorMarkup({
               </label>
 
               <label class="field">
-                <span class="field__label">Archivos de apoyo</span>
+                <span class="field__label">Adjuntar evidencias</span>
                 <input
                   id="bitacora-archivos"
                   name="archivos"
@@ -536,13 +636,22 @@ function buildEditorMarkup({
                   class="field__input"
                   multiple
                   accept="image/*,video/*,application/pdf,audio/*"
-                  capture="environment"
                 />
                 <small class="field__hint">
-                  Pueden adjuntar imagenes, video, audio o PDF. Si el flujo de uploads
-                  todavia no esta completo, al menos queda registro local en el draft.
+                  Seleccionen imágenes, fotos, videos, audios o PDF desde el dispositivo.
                 </small>
               </label>
+
+              <section class="audio-recorder" aria-labelledby="audio-recorder-title">
+                <div>
+                  <p id="audio-recorder-title" class="audio-recorder__title">Grabar audio directamente</p>
+                  <p id="audio-recorder-status" class="audio-recorder__status">El audio quedará adjunto y se subirá al guardar la bitácora.</p>
+                </div>
+                <div class="audio-recorder__actions">
+                  <button type="button" class="btn btn--ghost" id="bitacora-audio-start-btn">● Grabar audio</button>
+                  <button type="button" class="btn btn--ghost" id="bitacora-audio-stop-btn" disabled>Detener</button>
+                </div>
+              </section>
 
               <div id="bitacora-files-preview" class="files-preview">
                 ${renderFilesPreview(draft.archivos || [])}
@@ -609,6 +718,7 @@ function bindEditorEvents(student) {
   const form = viewRoot.querySelector("#bitacora-form");
   const processSelect = viewRoot.querySelector("#bitacora-process-select");
   const fechaInput = viewRoot.querySelector("#bitacora-fecha");
+  const horaInput = viewRoot.querySelector("#bitacora-hora");
   const tituloInput = viewRoot.querySelector("#bitacora-titulo");
   const etiquetasInput = viewRoot.querySelector("#bitacora-etiquetas");
   const tareasInput = viewRoot.querySelector("#bitacora-tareas");
@@ -619,8 +729,11 @@ function bindEditorEvents(student) {
   const contenidoInput = viewRoot.querySelector("#bitacora-contenido");
   const archivosInput = viewRoot.querySelector("#bitacora-archivos");
   const videosInput = viewRoot.querySelector("#bitacora-videos");
+  const audioStartBtn = viewRoot.querySelector("#bitacora-audio-start-btn");
+  const audioStopBtn = viewRoot.querySelector("#bitacora-audio-stop-btn");
   const resetBtn = viewRoot.querySelector("#bitacora-reset-btn");
   const refreshBtn = viewRoot.querySelector("#bitacora-refresh-btn");
+  const historyScopeBtn = viewRoot.querySelector("#bitacora-history-scope-btn");
   const historySearchInput = viewRoot.querySelector("#bitacoras-history-search");
   const printBtn = viewRoot.querySelector("#bitacora-print-btn");
   const backSearchBtn = viewRoot.querySelector("#editor-back-search-btn");
@@ -634,6 +747,7 @@ function bindEditorEvents(student) {
 
   [
     fechaInput,
+    horaInput,
     tituloInput,
     tareasInput,
     contenidoInput,
@@ -656,12 +770,34 @@ function bindEditorEvents(student) {
   }
 
   if (groupResultsContainer) {
-    groupResultsContainer.addEventListener("click", (event) => {
+    groupResultsContainer.addEventListener("click", async (event) => {
       const button = event.target.closest("[data-group-add-student]");
       if (!button) return;
 
       const studentId = button.getAttribute("data-group-add-student");
-      addStudentToGroupDraft(student, studentId);
+      const previousSearch = groupSearchInput?.value;
+      if (button.disabled) return;
+      button.disabled = true;
+      const previousLabel = button.textContent;
+      button.textContent = "Agregando…";
+      let added = false;
+      try {
+        added = await addStudentToGroupDraft(student, studentId);
+      } finally {
+        if (button.isConnected) {
+          button.disabled = false;
+          button.textContent = previousLabel;
+        }
+      }
+      // No borrar una búsqueda nueva escrita mientras se cargaba el perfil.
+      if (added && groupSearchInput && groupSearchInput.value === previousSearch) {
+        groupSearchInput.value = "";
+        if (groupSearchDebounceTimer) {
+          clearTimeout(groupSearchDebounceTimer);
+          groupSearchDebounceTimer = null;
+        }
+        groupSearchInput.focus();
+      }
       renderGroupSelectionBlocks(student);
       renderDraftMetaBlock(student);
     });
@@ -858,6 +994,14 @@ function bindEditorEvents(student) {
     );
   }
 
+  if (audioStartBtn) {
+    audioStartBtn.addEventListener("click", () => startAudioRecording(student));
+  }
+
+  if (audioStopBtn) {
+    audioStopBtn.addEventListener("click", stopAudioRecording);
+  }
+
   const multiInputKeys = [
     "docentes",
     "etiquetas",
@@ -1034,6 +1178,12 @@ function bindEditorEvents(student) {
         student
       );
     });
+
+    filesPreview.addEventListener("error", (event) => {
+      const player = event.target.closest?.(".file-chip__audio-preview");
+      if (!player) return;
+      setAppError("No se pudo preparar este audio para escucharlo. Elimínalo y grábalo nuevamente.");
+    }, true);
   }
 
   if (resetBtn) {
@@ -1056,10 +1206,23 @@ function bindEditorEvents(student) {
     });
   }
 
+  if (historyScopeBtn) {
+    historyScopeBtn.addEventListener("click", () => {
+      showAllHistoryProcesses = !showAllHistoryProcesses;
+      renderHistoryBlock(student);
+    });
+  }
+
   if (historySearchInput) {
     historySearchInput.addEventListener("input", () => {
       currentHistorySearchQuery = toStringSafe(historySearchInput.value);
-      renderHistoryBlock(student);
+      // No se vuelve a construir todo el historial mientras llega cada tecla:
+      // así el campo conserva respuesta inmediata incluso con muchas bitácoras.
+      if (historySearchDebounceTimer) clearTimeout(historySearchDebounceTimer);
+      historySearchDebounceTimer = setTimeout(() => {
+        renderHistoryBlock(student);
+        historySearchDebounceTimer = null;
+      }, HISTORY_SEARCH_DEBOUNCE_MS);
     });
   }
 
@@ -1100,6 +1263,9 @@ function bindEditorEvents(student) {
   }
 
   if (form) {
+    form.addEventListener("input", (event) => {
+      if (event.target.matches("[data-diagnosis-field]")) handleDraftInput(student);
+    });
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
       await handleSubmit(student);
@@ -1118,7 +1284,7 @@ function bindMissingStateEvents() {
   }
 }
 
-function renderReactiveBlocks(state, config, preferredStudentRef = null) {
+function renderReactiveBlocks(state, config, preferredStudentRef = null, { draftOnly = false } = {}) {
   const student = getStudentFromState(
     state,
     preferredStudentRef || currentEditorStudentKey
@@ -1129,15 +1295,14 @@ function renderReactiveBlocks(state, config, preferredStudentRef = null) {
   const studentContainer = viewRoot.querySelector("#editor-student-summary");
   const historyContainer = viewRoot.querySelector("#bitacoras-history");
 
-  if (studentContainer) {
+  if (studentContainer && !draftOnly) {
     studentContainer.innerHTML = renderStudentSummaryCompact(student);
   }
 
-  renderHistoryBlock(student, state, config);
+  if (!draftOnly) renderHistoryBlock(student, state, config);
 
-  refillFormIfNeeded(student);
+  refillFormIfNeeded(student, { renderOverrides: false });
   renderGroupSelectionBlocks(student);
-  renderStudentOverridesBlock(student);
   renderFilesPreviewBlock(student);
   renderDraftMetaBlock(student);
   updateSaveButtonState(Boolean(state?.app?.saving));
@@ -1204,7 +1369,10 @@ function scheduleGroupSearchRender(student) {
   }
 
   groupSearchDebounceTimer = setTimeout(() => {
-    renderGroupSelectionBlocks(student);
+    // Al escribir sólo cambia la lista de coincidencias. Volver a construir
+    // los chips, el resumen y las personalizaciones de todo el grupo hacía
+    // que cada letra se sintiera lenta, especialmente en grupos grandes.
+    renderGroupSearchResults(student);
     groupSearchDebounceTimer = null;
   }, GROUP_SEARCH_DEBOUNCE_MS);
 }
@@ -1213,7 +1381,8 @@ function renderHistoryBlock(student, state = getState(), config = CONFIG) {
   const historyContainer = viewRoot?.querySelector("#bitacoras-history");
   if (!historyContainer) return;
 
-  const hasActiveProcess = Boolean(toStringSafe(currentEditorProcessKey));
+  const hasActiveProcess =
+    !showAllHistoryProcesses && Boolean(toStringSafe(currentEditorProcessKey));
   const totalForStudent = getRawBitacorasFromState(student).length;
 
   // Mantener el titulo del historial sincronizado con el proceso activo.
@@ -1223,7 +1392,9 @@ function renderHistoryBlock(student, state = getState(), config = CONFIG) {
     const activeProcessLabel = toStringSafe(
       activeProcess?.label || activeProcess?.detalle || activeProcess?.arte || "Proceso"
     );
-    historyTitle.textContent = `Bitacoras registradas (${activeProcessLabel})`;
+    historyTitle.textContent = showAllHistoryProcesses
+      ? "Todas las bitácoras del estudiante"
+      : `Bitacoras registradas (${activeProcessLabel})`;
   }
 
   historyContainer.innerHTML = renderBitacorasHistory(
@@ -1234,6 +1405,13 @@ function renderHistoryBlock(student, state = getState(), config = CONFIG) {
     currentHistorySearchQuery,
     { hasActiveProcess, totalForStudent }
   );
+
+  const scopeButton = viewRoot?.querySelector("#bitacora-history-scope-btn");
+  if (scopeButton) {
+    scopeButton.textContent = showAllHistoryProcesses
+      ? "Solo este proceso"
+      : "Ver todas las bitácoras";
+  }
 }
 
 function handleModeChange(student, mode) {
@@ -1245,7 +1423,7 @@ function handleModeChange(student, mode) {
     draft: currentDraft,
     student,
     mode: safeMode,
-    allStudents: getAllStudentsFromState(getState()),
+    allStudents: getAllStudents(),
   });
 
   updateDraft(nextDraft);
@@ -1266,6 +1444,8 @@ function handleFilesChange(event, student, kind = "support") {
     ? currentDraft.archivos.filter((file) => (file.kind || "support") !== kind)
     : [];
 
+  // Abrir una bitácora no debe repintar todo el historial antes de mostrar el
+  // formulario. Este flujo ya actualiza solamente los bloques necesarios.
   updateDraft({
     ...currentDraft,
     studentId: studentRef,
@@ -1275,6 +1455,138 @@ function handleFilesChange(event, student, kind = "support") {
 
   renderFilesPreviewBlock(student);
   renderDraftMetaBlock(student);
+}
+
+function setAudioRecorderUi({ recording = false, message = "" } = {}) {
+  const startButton = viewRoot?.querySelector("#bitacora-audio-start-btn");
+  const stopButton = viewRoot?.querySelector("#bitacora-audio-stop-btn");
+  const status = viewRoot?.querySelector("#audio-recorder-status");
+
+  if (startButton) startButton.disabled = recording;
+  if (stopButton) stopButton.disabled = !recording;
+  if (status && message) status.textContent = message;
+}
+
+function formatRecordingTime(totalSeconds = 0) {
+  const safeSeconds = Math.max(0, Number(totalSeconds) || 0);
+  const minutes = Math.floor(safeSeconds / 60);
+  const seconds = safeSeconds % 60;
+  return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+}
+
+function stopAudioTimer() {
+  if (activeAudioTimer) clearInterval(activeAudioTimer);
+  activeAudioTimer = null;
+}
+
+function startAudioTimer() {
+  stopAudioTimer();
+  activeAudioSeconds = 0;
+  setAudioRecorderUi({
+    recording: true,
+    message: `⏺ Grabando: ${formatRecordingTime(activeAudioSeconds)}. Pulsa Detener cuando termines.`,
+  });
+  activeAudioTimer = setInterval(() => {
+    activeAudioSeconds += 1;
+    setAudioRecorderUi({
+      recording: true,
+      message: `⏺ Grabando: ${formatRecordingTime(activeAudioSeconds)}. Pulsa Detener cuando termines.`,
+    });
+  }, 1000);
+}
+
+function releaseAudioStream() {
+  stopAudioTimer();
+  activeAudioStream?.getTracks?.().forEach((track) => track.stop());
+  activeAudioStream = null;
+}
+
+function stopAudioRecording() {
+  if (activeAudioRecorder?.state === "recording") {
+    stopAudioTimer();
+    setAudioRecorderUi({
+      recording: true,
+      message: `Finalizando la grabación (${formatRecordingTime(activeAudioSeconds)})…`,
+    });
+    activeAudioRecorder.requestData?.();
+    activeAudioRecorder.stop();
+  }
+}
+
+async function startAudioRecording(student) {
+  if (activeAudioRecorder?.state === "recording") return;
+
+  if (!navigator?.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+    setAppError("Este navegador no permite grabar audio directamente. Puedes adjuntar un archivo de audio.");
+    return;
+  }
+
+  try {
+    activeAudioStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const preferredType = ["audio/webm;codecs=opus", "audio/webm", "audio/ogg;codecs=opus"]
+      .find((type) => MediaRecorder.isTypeSupported?.(type));
+    activeAudioChunks = [];
+    activeAudioRecorder = preferredType
+      ? new MediaRecorder(activeAudioStream, { mimeType: preferredType })
+      : new MediaRecorder(activeAudioStream);
+
+    activeAudioRecorder.addEventListener("dataavailable", (event) => {
+      if (event.data?.size) activeAudioChunks.push(event.data);
+    });
+
+    activeAudioRecorder.addEventListener("stop", () => {
+      const recorderMimeType = activeAudioRecorder?.mimeType || preferredType || "audio/webm";
+      const mimeType = recorderMimeType.split(";")[0] || "audio/webm";
+      const extension = mimeType.includes("ogg") ? "ogg" : "webm";
+      const audioBlob = new Blob(activeAudioChunks, { type: mimeType });
+      if (!audioBlob.size) {
+        releaseAudioStream();
+        activeAudioRecorder = null;
+        activeAudioChunks = [];
+        setAudioRecorderUi({ recording: false, message: "No se detectó audio. Revisa el permiso y vuelve a grabar." });
+        setAppError("La grabación quedó vacía. Verifica que el micrófono tenga permiso y vuelve a intentarlo.");
+        return;
+      }
+      const file = new File(
+        [audioBlob],
+        `grabacion-bitacora-${new Date().toISOString().replace(/[:.]/g, "-")}.${extension}`,
+        { type: mimeType }
+      );
+      const previewUrl = URL.createObjectURL(audioBlob);
+      const currentDraft = getDraftForContext(student);
+      updateDraft({
+        ...currentDraft,
+        archivos: [
+          ...(currentDraft.archivos || []),
+          {
+            ...mapFileToDraftItem(file, "audio"),
+            // Se conserva la URL exacta del Blob que acaba de generar el
+            // grabador para poder escucharlo antes de cualquier subida.
+            previewUrl,
+          },
+        ],
+      });
+      renderFilesPreviewBlock(student);
+      renderDraftMetaBlock(student);
+      releaseAudioStream();
+      activeAudioRecorder = null;
+      activeAudioChunks = [];
+      setAudioRecorderUi({
+        recording: false,
+        message: `Grabación de ${formatRecordingTime(activeAudioSeconds)} adjunta. Escúchala abajo antes de guardar.`,
+      });
+    }, { once: true });
+
+    activeAudioRecorder.start(1000);
+    startAudioTimer();
+  } catch (error) {
+    releaseAudioStream();
+    activeAudioRecorder = null;
+    setAudioRecorderUi({ recording: false, message: "No se pudo iniciar el micrófono." });
+    setAppError(error?.name === "NotAllowedError"
+      ? "Necesitamos permiso para usar el micrófono. Puedes permitirlo o adjuntar un audio."
+      : "No se pudo iniciar la grabación de audio.");
+  }
 }
 
 function removeDraftFile(index, student) {
@@ -1300,15 +1612,19 @@ function removeDraftFile(index, student) {
   renderDraftMetaBlock(student);
 }
 
-function refillFormIfNeeded(student) {
+function refillFormIfNeeded(student, { renderOverrides = true } = {}) {
+  renderDiagnosisForm(student);
   const draft = getDraftForContext(student);
   const structured = getStructuredDraftFields(draft, student);
 
   syncInputValue("#bitacora-fecha", normalizeLocalDateInput(draft.fechaClase) || getTodayDate());
+  syncInputValue("#bitacora-hora", normalizeClassTime(draft.horaClase));
   syncInputValue("#bitacora-titulo", draft.titulo || buildAutoTitle(student, draft.fechaClase, draft));
   syncTextareaValue("#bitacora-tareas", structured.tareas || "");
   syncTextareaValue("#bitacora-contenido", draft.contenido || "");
-  syncInputValue("#bitacora-docentes-input", "");
+  // El texto pendiente no debe desaparecer si llega una actualización
+  // reactiva mientras el docente todavía no ha pulsado "Agregar".
+  syncInputValue("#bitacora-docentes-input", draft.pendingDocenteInput || "");
   syncInputValue("#bitacora-etiquetas-input", "");
   syncInputValue("#bitacora-componente-corporal-input", "");
   syncInputValue("#bitacora-componente-tecnico-input", "");
@@ -1320,7 +1636,7 @@ function refillFormIfNeeded(student) {
   renderMultiValueSelection("componenteTecnico", structured.componenteTecnico || []);
   renderMultiValueSelection("componenteTeorico", structured.componenteTeorico || []);
   renderMultiValueSelection("componenteObras", structured.componenteObras || []);
-  renderStudentOverridesBlock(student);
+  if (renderOverrides) renderStudentOverridesBlock(student);
 }
 
 function refillFormFromDraft(student) {
@@ -1351,10 +1667,11 @@ function renderMultiValueSelection(key, values = []) {
   const container = viewRoot?.querySelector(`[data-multi-values="${key}"]`);
   if (!container) return;
 
-  container.innerHTML = renderMultiValueChips(key, values);
-
   // Mostrar el buscador de chips solo cuando hay varios, y re-aplicar el filtro.
-  const safeValues = normalizeListValues(values);
+  const safeValues = key === "docentes"
+    ? normalizeTeacherValues(values, { splitCommas: true })
+    : normalizeListValues(values);
+  container.innerHTML = renderMultiValueChips(key, safeValues);
   const searchWrap = viewRoot?.querySelector(`[data-chip-search-wrap="${key}"]`);
   if (searchWrap) {
     searchWrap.classList.toggle(
@@ -1399,10 +1716,15 @@ function addMultiValueSelection(key, rawValue, student) {
 
   if (key === "docentes") docentesTouched = true;
 
-  const nextValues = normalizeListValues([
-    ...getMultiValueSelection(key),
-    ...valuesToAdd,
-  ]);
+  const nextValues = key === "docentes"
+    ? normalizeTeacherValues([
+        ...getMultiValueSelection(key),
+        ...valuesToAdd,
+      ], { splitCommas: true })
+    : normalizeListValues([
+        ...getMultiValueSelection(key),
+        ...valuesToAdd,
+      ]);
 
   renderMultiValueSelection(key, nextValues);
   if (input) input.value = "";
@@ -1674,6 +1996,33 @@ function loadBitacoraForEditing(student, bitacoraId, sourceOverride = null) {
     return;
   }
 
+  if (!prepareBitacoraForEditing(student, safeBitacoraId, source)) return;
+  refillFormFromDraft(student);
+  renderGroupSelectionBlocks(student);
+  renderFilesPreviewBlock(student);
+  renderDraftMetaBlock(student);
+  syncModeInputs();
+  updateSaveButtonState(false);
+  viewRoot?.querySelector("#bitacora-form")?.scrollIntoView({
+    behavior: "smooth",
+    block: "start",
+  });
+}
+
+function prepareBitacoraForEditing(student, bitacoraId, sourceOverride = null) {
+  const safeBitacoraId = toStringSafe(bitacoraId);
+  if (!safeBitacoraId) return false;
+
+  const source =
+    sourceOverride ||
+    getBitacorasFromState(student).find(
+      (item) => toStringSafe(item.id) === safeBitacoraId
+    );
+  if (!source) {
+    setAppError("No se encontro la bitacora para editar.");
+    return false;
+  }
+
   const normalized = normalizeBitacora(source);
   const studentRef = getStudentIdentity(student);
   const nextMode = getAllowedMode(normalized.mode || CONFIG.modes.individual);
@@ -1692,6 +2041,7 @@ function loadBitacoraForEditing(student, bitacoraId, sourceOverride = null) {
         ? normalizeStudentRefs(normalized.studentRefs)
         : [{ id: studentRef, name: getStudentName(student) }],
     fechaClase: normalizeLocalDateInput(normalized.fechaClase) || getTodayDate(),
+    horaClase: normalizeClassTime(normalized.horaClase || normalized.hora || normalized.classTime || normalized.time || normalized.sessionTime),
     titulo: normalized.titulo || buildAutoTitle(student, normalized.fechaClase, normalized),
     docentes: normalizeListValues(normalized.docentes || normalized.docente),
     docente: firstNonEmpty(normalized.docente, ...(normalized.docentes || [])),
@@ -1703,25 +2053,21 @@ function loadBitacoraForEditing(student, bitacoraId, sourceOverride = null) {
       nextStudentIds
     ),
     processKey: normalized.processKey || normalized.process?.processKey || "",
+    metadata: normalized.metadata || {},
+    initialDiagnosis: normalized.metadata?.initialDiagnosis || null,
+    initialDiagnoses: normalized.metadata?.initialDiagnoses || (normalized.metadata?.initialDiagnosis ? { [normalized.metadata.initialDiagnosis.studentId]: normalized.metadata.initialDiagnosis } : {}),
     editingBitacoraId: safeBitacoraId,
-  });
+    pendingDocenteInput: "",
+  }, { notify: false });
 
   currentEditorMode = nextMode;
   currentEditorProcessKey = normalized.processKey || normalized.process?.processKey || "";
   currentEditingBitacoraId = safeBitacoraId;
+  currentEditingUpdatedAt = getTimestamp(source.updatedAt);
   // Edicion de bitacora guardada: respetar sus docentes, no inyectar sugerido.
   docentesTouched = true;
   clearAppError();
-  refillFormFromDraft(student);
-  renderGroupSelectionBlocks(student);
-  renderFilesPreviewBlock(student);
-  renderDraftMetaBlock(student);
-  syncModeInputs();
-  updateSaveButtonState(false);
-  viewRoot?.querySelector("#bitacora-form")?.scrollIntoView({
-    behavior: "smooth",
-    block: "start",
-  });
+  return true;
 }
 
 async function handleDeleteBitacora(student, bitacoraId) {
@@ -1804,7 +2150,23 @@ async function handleSubmit(student) {
     return;
   }
 
+  if (getState()?.bitacoras?.loading) {
+    setAppError("Espera a que termine de cargar el historial del estudiante.");
+    return;
+  }
+  try {
+    await ensureDiagnosisHistories(student);
+    renderDiagnosisForm(student);
+  } catch (error) {
+    setAppError("No se pudo comprobar el historial para el diagnóstico. Intenta guardar de nuevo.");
+    return;
+  }
   let draft = updateDraftFromForm(student);
+  if (diagnosisStudents(student).some(ref => diagnosisNeededFor(ref, student) && DIAGNOSIS_FIELDS.some(([key]) => !draft.initialDiagnoses?.[ref.id]?.[key]?.trim()))) {
+    setAppError("Completa el diagnóstico inicial y el registro de la clase antes de guardar. Si algo aún no se ha observado, escribe Por explorar.");
+    viewRoot?.querySelector("[data-diagnosis-field]")?.focus();
+    return;
+  }
   const validation = validateDraft(draft, student);
 
   if (!validation.valid) {
@@ -1821,15 +2183,11 @@ async function handleSubmit(student) {
     title: "Guardando",
   });
 
-  // Permite que el navegador pinte el estado de guardado antes de recorrer el
-  // historial para buscar duplicados. Sin esta pausa de un frame, un historial
-  // grande puede ocultar la confirmación visual durante varios segundos.
-  await new Promise((resolve) => requestAnimationFrame(resolve));
-
   try {
     let editingBitacoraId = toStringSafe(
       draft.editingBitacoraId || currentEditingBitacoraId
     );
+    let editingExpectedUpdatedAt = editingBitacoraId ? currentEditingUpdatedAt : 0;
 
     if (!editingBitacoraId) {
       const duplicatePayload = buildBitacoraPayload(student, draft);
@@ -1841,6 +2199,8 @@ async function handleSubmit(student) {
 
         editingBitacoraId = toStringSafe(duplicate.id || duplicate.bitacoraId);
         currentEditingBitacoraId = editingBitacoraId;
+        editingExpectedUpdatedAt = getTimestamp(duplicate.updatedAt);
+        currentEditingUpdatedAt = editingExpectedUpdatedAt;
       }
     }
 
@@ -1871,23 +2231,32 @@ async function handleSubmit(student) {
     };
     const payload = buildBitacoraPayload(student, draft);
     const saved = editingBitacoraId
-      ? await updateBitacora(editingBitacoraId, payload)
-      : await createBitacora(payload);
+      ? await updateBitacora(editingBitacoraId, payload, {
+          fullPayload: true,
+          expectedUpdatedAt: editingExpectedUpdatedAt,
+          waitForRepertoireSync: false,
+        })
+      : await createBitacora(payload, { waitForRepertoireSync: false });
+    // La hora es la llave de conciliación. Tras guardar, se lee el documento
+    // real para no mostrar un éxito si el navegador conservó un módulo viejo
+    // o Firebase no devolvió el valor escrito.
+    // La hora viaja en el mismo payload que el resto de la bitácora. Evitamos
+    // una lectura adicional de Firebase, especialmente costosa en registros
+    // grupales, y usamos la respuesta de la escritura confirmada.
     const normalized = normalizeCreatedBitacora(saved, payload);
+    for (const id of payload.studentIds || []) diagnosisHistories.set(id, [normalized]);
 
     const relatedStudentIds = Array.isArray(normalized.studentIds)
       ? normalized.studentIds
       : [studentRef];
 
-    relatedStudentIds.forEach((id) => {
-      if (!id) return;
-      addBitacoraForStudent(id, normalized);
-    });
-
     const fallbackId = getStudentFallbackId(student);
-    if (fallbackId && !relatedStudentIds.includes(fallbackId)) {
-      addBitacoraForStudent(fallbackId, normalized);
-    }
+    addBitacoraForStudents(
+      fallbackId && !relatedStudentIds.includes(fallbackId)
+        ? [...relatedStudentIds, fallbackId]
+        : relatedStudentIds,
+      normalized
+    );
 
     resetDraftForContext({
       mode: draft.mode || CONFIG.modes.individual,
@@ -1895,9 +2264,13 @@ async function handleSubmit(student) {
     });
 
     refillFormFromDraft(student);
-    lastSaveNotice = editingBitacoraId
-      ? "Bitácora actualizada y subida a Firebase."
-      : "Bitácora guardada y subida a Firebase.";
+    const participantCount = getBitacoraParticipantIds(normalized).length;
+    const isGroupSave = isGroupBitacora(normalized) && participantCount > 1;
+    lastSaveNotice = isGroupSave
+      ? `Bitácora grupal ${editingBitacoraId ? "actualizada" : "guardada"} para ${participantCount} estudiantes y subida a Firebase.`
+      : editingBitacoraId
+        ? "Bitácora actualizada y subida a Firebase."
+        : "Bitácora guardada y subida a Firebase.";
     renderGroupSelectionBlocks(student);
     renderFilesPreviewBlock(student);
     renderDraftMetaBlock(student);
@@ -1908,9 +2281,15 @@ async function handleSubmit(student) {
       resolveLoadingToast(loadingToastId, {
         type: "success",
         title: "Listo",
-        message: editingBitacoraId
-          ? "La bitácora se actualizó correctamente."
-          : "La bitácora se guardó correctamente.",
+        message: `${
+          editingBitacoraId
+            ? "La bitácora se actualizó correctamente."
+            : "La bitácora se guardó correctamente."
+        }${
+          isGroupSave
+            ? ` Quedó asociada a ${participantCount} estudiantes.`
+            : ""
+        }`,
       });
       loadingToastId = null;
     }
@@ -1990,15 +2369,13 @@ async function uploadDraftFilesToStorage(student, draft = {}) {
   setUploading(true);
 
   try {
-    const uploaded = [];
+    const uploaded = await Promise.all(
+      pending.map(async (item, index) => {
+        const file = item.sourceFile;
+        const path = buildStorageUploadPath(student, file, item.kind, index);
+        const result = await uploadFileResumable(path, file);
 
-    for (let index = 0; index < pending.length; index += 1) {
-      const item = pending[index];
-      const file = item.sourceFile;
-      const path = buildStorageUploadPath(student, file, item.kind, index);
-      const result = await uploadFileResumable(path, file);
-
-      uploaded.push({
+        return {
         name: result?.name || item?.name || `Archivo ${index + 1}`,
         type: result?.type || item?.type || "",
         size: Number(result?.size || item?.size || 0),
@@ -2006,8 +2383,9 @@ async function uploadDraftFilesToStorage(student, draft = {}) {
         path: result?.path || path,
         kind: item?.kind || "support",
         uploadedAt: new Date().toISOString(),
-      });
-    }
+        };
+      })
+    );
 
     const existing = files
       .filter((item) => item?.url || item?.path)
@@ -2084,16 +2462,13 @@ async function findPotentialDuplicateBitacora(student, payload = {}) {
     ...[...relatedIds].flatMap((studentId) => getBitacorasFromState(studentId)),
   ];
   items = dedupeBitacorasById(items);
-  if (!items.length) {
-    try {
-      items = await safeLoadBitacoras(student);
-    } catch (error) {
-      console.warn("No se pudo consultar historial para validar duplicados:", error);
-      return null;
-    }
-  }
+  // Guardar no debe esperar una consulta de historial completa. Si el
+  // historial aún no llegó a esta pantalla, se conserva el registro nuevo;
+  // las duplicaciones conocidas se siguen detectando con el estado cargado.
+  if (!items.length) return null;
 
   const targetDate = normalizeClassDate(payload.fechaClase);
+  const targetTime = normalizeClassTime(payload.horaClase || payload.hora);
   const targetTeacher = normalizeDuplicateToken(payload.process?.docente);
   const targetProcess = normalizeDuplicateProcess(payload);
 
@@ -2105,6 +2480,13 @@ async function findPotentialDuplicateBitacora(student, payload = {}) {
     if (!hasSameStudent) return false;
 
     if (normalizeClassDate(item.fechaClase) !== targetDate) return false;
+
+    const itemTime = normalizeClassTime(
+      item.horaClase || item.hora || item.classTime || item.time || item.sessionTime
+    );
+    // Dos clases del mismo proceso y día son válidas si ambas tienen horas
+    // distintas. Con registros históricos sin hora conservamos la alerta.
+    if (targetTime && itemTime && targetTime !== itemTime) return false;
 
     const itemTeacher = normalizeDuplicateToken(
       item?.process?.docente || item?.docente || item?.teacher
@@ -2553,9 +2935,10 @@ async function safeLoadBitacoras(studentOrRef) {
     studentOrRef && typeof studentOrRef === "object"
       ? getStudentLinkedIds(studentOrRef)
       : normalizeStudentIds([studentOrRef]);
-  const response = await getBitacorasByStudentIds(linkedStudentIds, {
-    processKey: currentEditorProcessKey || "",
-  });
+  // Cargamos todo el historial del estudiante. El filtro de proceso se
+  // aplica en la vista para permitir consultar otras etapas y bitácoras
+  // grupales sin volver a descargar datos.
+  const response = await getBitacorasByStudentIds(linkedStudentIds);
   const items = normalizeBitacorasResponse(response);
   return sortBitacorasByDate(items);
 }
@@ -2586,6 +2969,7 @@ function normalizeBitacora(item) {
     docentes: normalizeListValues(item.docentes || item.docente || item.process?.docente),
     docente: firstNonEmpty(item.docente, item.process?.docente),
     fechaClase: normalizeLocalDateInput(item.fechaClase || item.fecha || item.classDate || ""),
+    horaClase: normalizeClassTime(item.horaClase || item.hora || item.classTime || item.time || item.sessionTime),
     archivos: normalizeFiles(item.archivos || item.attachments || []),
     studentIds: normalizeStudentIds(item.studentIds || [item.studentId]),
     studentRefs: normalizeStudentRefs(item.studentRefs || []),
@@ -2594,6 +2978,7 @@ function normalizeBitacora(item) {
       normalizeStudentIds(item.studentIds || [item.studentId])
     ),
     createdAt: item.createdAt || item.created_at || item.fechaRegistro || "",
+    updatedAt: item.updatedAt || item.updated_at || "",
     author: item.author || null,
     process: item.process || {},
     processKey:
@@ -2714,6 +3099,7 @@ function buildBitacoraPayload(student, draft) {
     content: String(draft.contenido || "").trim(),
     tags: normalizeTags(draft.etiquetas),
     fechaClase: normalizeLocalDateInput(draft.fechaClase) || getTodayDate(),
+    horaClase: normalizeClassTime(draft.horaClase),
     docentes: selectedTeachers,
     docente: selectedTeacher,
     attachments: normalizeFiles(draft.archivos),
@@ -2746,6 +3132,7 @@ function buildBitacoraPayload(student, draft) {
         student.area
       ),
     },
+    metadata: { ...(draft.metadata || {}), initialDiagnosis: draft.initialDiagnoses?.[studentRef] || draft.initialDiagnosis || null, initialDiagnoses: draft.initialDiagnoses || {} },
     author: buildAuthorFromState(),
     createdAt: new Date().toISOString(),
   });
@@ -2781,7 +3168,7 @@ function validateDraft(draft, student) {
     const selectedStudents = getSelectedStudentsForDraft(
       draft,
       student,
-      getAllStudentsFromState(getState())
+      getAllStudents()
     );
 
     if (selectedStudents.length < 2) {
@@ -2797,7 +3184,7 @@ function validateDraft(draft, student) {
   return { valid: true };
 }
 
-function collectStudentOverridesFromForm(selectedStudents = []) {
+function collectStudentOverridesFromForm(selectedStudents = [], existingOverrides = {}) {
   const next = {};
 
   selectedStudents.forEach((selectedStudent) => {
@@ -2812,7 +3199,18 @@ function collectStudentOverridesFromForm(selectedStudents = []) {
         ? Boolean(toggleControl.checked)
         : toggleControl?.getAttribute("aria-pressed") === "true";
 
+    const existing = getStudentOverrideForDraft(
+      { studentOverrides: existingOverrides },
+      studentId
+    );
+
     if (!enabled) {
+      if (existing.processKey) {
+        next[studentId] = {
+          ...buildEmptyStudentOverride(),
+          processKey: existing.processKey,
+        };
+      }
       return;
     }
 
@@ -2822,6 +3220,7 @@ function collectStudentOverridesFromForm(selectedStudents = []) {
 
     const override = {
       enabled,
+      processKey: existing.processKey,
       tareas,
       etiquetas: getOverrideMultiValueSelection(studentId, "etiquetas"),
       componenteCorporal: getOverrideMultiValueSelection(
@@ -2856,7 +3255,7 @@ function updateDraftFromForm(student, options = {}) {
   // cada pulsación; el estudiante activo basta para reconstruir el draft.
   const allStudents =
     requestedMode === CONFIG.modes.group || existingDraft.mode === CONFIG.modes.group
-      ? getAllStudents()
+      ? getDraftStudentRecords(existingDraft, student)
       : [student];
 
   const selectedStudentsForRequestedMode = getSelectedStudentsForDraft(
@@ -2895,8 +3294,12 @@ function updateDraftFromForm(student, options = {}) {
     componenteTeorico: getMultiValueSelection("componenteTeorico"),
     componenteObras: getMultiValueSelection("componenteObras"),
   };
+  const pendingDocenteInput = toStringSafe(
+    viewRoot?.querySelector("#bitacora-docentes-input")?.value
+  );
 
   const nextFecha = normalizeLocalDateInput(viewRoot?.querySelector("#bitacora-fecha")?.value || "");
+  const nextHora = normalizeClassTime(viewRoot?.querySelector("#bitacora-hora")?.value || "");
   const nextTitulo = buildAutoTitle(student, nextFecha, {
     mode: nextMode,
     studentRefs: selectedStudents.map((item) => ({ id: item.id, name: item.name })),
@@ -2925,17 +3328,20 @@ function updateDraftFromForm(student, options = {}) {
             },
           ],
     fechaClase: nextFecha,
+    horaClase: nextHora,
     titulo: nextTitulo,
     docentes: structuredFields.docentes,
     docente: structuredFields.docentes[0] || "",
+    pendingDocenteInput,
     etiquetas: getMultiValueSelection("etiquetas"),
     contenido: nextContenido,
+    initialDiagnoses: readDiagnosisForm(student, existingDraft),
     archivos: Array.isArray(existingDraft.archivos)
       ? existingDraft.archivos
       : [],
     studentOverrides:
       nextMode === CONFIG.modes.group
-        ? collectStudentOverridesFromForm(selectedStudents)
+        ? collectStudentOverridesFromForm(selectedStudents, existingDraft.studentOverrides)
         : {},
   };
 
@@ -2991,7 +3397,7 @@ function getDraftForContext(student) {
       mode: normalizedMode,
     },
     student,
-    normalizedMode === CONFIG.modes.group ? getAllStudents() : [student]
+    normalizedMode === CONFIG.modes.group ? getDraftStudentRecords(draft, student) : [student]
   );
 
   return {
@@ -3019,6 +3425,7 @@ function getDraftForContext(student) {
             },
           ],
     fechaClase: normalizeLocalDateInput(draft.fechaClase) || getTodayDate(),
+    horaClase: normalizeClassTime(draft.horaClase),
     titulo: draft.titulo || "",
     docentes: resolveDraftTeachersWithSuggestion(draft, defaultDraft),
     docente: firstNonEmpty(
@@ -3033,11 +3440,10 @@ function getDraftForContext(student) {
 }
 
 function getInitialGroupRefsFromSelection() {
-  const state = getState();
-  const selectedIds = normalizeStudentIds(state?.search?.selectedStudentIds || []);
+  const selectedIds = normalizeStudentIds(getSelectedStudentIds());
   if (!selectedIds.length) return [];
 
-  const allStudents = getAllStudentsFromState(state);
+  const allStudents = selectedIds.map(getCachedStudentById).filter(Boolean);
   return selectedIds
     .filter((id) => !isGroupPlaceholderId(id))
     .map((id) => {
@@ -3072,7 +3478,7 @@ function createDefaultDraft(studentRef, student, mode = CONFIG.modes.individual)
         },
       ];
   // En grupal, si no hay docente en el proceso/estudiante base, usar el del usuario en sesion.
-  const sessionUser = getState()?.auth?.user || null;
+  const sessionUser = getSlice("auth")?.user || null;
   const sessionTeacher =
     normalizedMode === CONFIG.modes.group
       ? firstNonEmpty(sessionUser?.name, sessionUser?.displayName)
@@ -3095,6 +3501,7 @@ function createDefaultDraft(studentRef, student, mode = CONFIG.modes.individual)
     studentRefs: refs.filter((item) => item.id),
     processKey: activeProcess?.processKey || "",
     fechaClase: getTodayDate(),
+    horaClase: "",
     titulo: "",
     docentes: normalizeListValues(suggestedTeacher),
     docente: suggestedTeacher,
@@ -3147,6 +3554,7 @@ function resetDraftForContext({ mode = CONFIG.modes.individual, student } = {}) 
   resetDraft(nextDraft);
   clearUploads();
   currentEditingBitacoraId = "";
+  currentEditingUpdatedAt = 0;
   currentEditorMode = getAllowedMode(mode);
   // Reinicio del formulario / cambio de proceso: vuelve a permitir el docente sugerido.
   docentesTouched = false;
@@ -3183,13 +3591,18 @@ function renderFilesPreview(files = []) {
                 <p class="file-chip__meta">
                   ${escapeHtml(
                     [
-                      file.kind === "video" ? "Video" : "Archivo",
+                      getAttachmentTypeLabel(file),
                       formatFileSize(file.size || 0),
                     ]
                       .filter(Boolean)
                       .join("  -  ")
                   )}
                 </p>
+                ${
+                  isAudioAttachment(file)
+                    ? `<audio class="file-chip__audio-preview" controls preload="auto" playsinline aria-label="Escuchar ${escapeHtml(file.name || "audio adjunto")}"><source src="${escapeHtml(getRenderableFileUrl(file))}" type="${escapeHtml(getFileMimeType(file) || "audio/webm")}" />Tu navegador no puede reproducir este audio.</audio>`
+                    : ""
+                }
               </div>
               <button
                 type="button"
@@ -3215,7 +3628,7 @@ function renderDraftMetaBlock(student) {
   container.innerHTML = renderDraftMeta(
     draft,
     student,
-    getAllStudents()
+    getDraftStudentRecords(draft, student)
   );
 }
 
@@ -3369,7 +3782,8 @@ function renderBitacorasHistory(
   }
 
   const sortedItems = sortBitacorasByDate(items);
-  const filteredItems = filterBitacorasBySearch(sortedItems, searchQuery);
+  const indexedItems = sortedItems.map((item, index) => ({ item, index }));
+  const filteredItems = indexedItems.filter(({ item }) => matchesBitacoraSearch(item, searchQuery));
 
   if (searchQuery && !filteredItems.length) {
     return `
@@ -3385,26 +3799,28 @@ function renderBitacorasHistory(
   return `
     <div class="bitacoras-list">
       ${filteredItems
-        .map((item) => {
-          const originalIndex = sortedItems.findIndex(
-            (candidate) => toStringSafe(candidate.id) === toStringSafe(item.id)
-          );
-          return renderBitacoraCard(
-            item,
-            originalIndex >= 0 ? originalIndex : 0,
-            sortedItems.length
-          );
-        })
+        .map(({ item, index }) => renderBitacoraCard(item, index, sortedItems.length))
         .join("")}
     </div>
   `;
 }
 
 function filterBitacorasBySearch(items = [], query = "") {
-  const needle = normalizeText(query);
-  if (!needle) return items;
+  return items.filter((item) => matchesBitacoraSearch(item, query));
+}
 
-  return items.filter((item) => normalizeText(buildBitacoraSearchText(item)).includes(needle));
+const bitacoraSearchTextCache = new WeakMap();
+
+function matchesBitacoraSearch(item = {}, query = "") {
+  const needle = normalizeText(query);
+  if (!needle) return true;
+
+  let searchable = bitacoraSearchTextCache.get(item);
+  if (!searchable) {
+    searchable = normalizeText(buildBitacoraSearchText(item));
+    bitacoraSearchTextCache.set(item, searchable);
+  }
+  return searchable.includes(needle);
 }
 
 function buildBitacoraSearchText(item = {}) {
@@ -3474,7 +3890,7 @@ function renderBitacoraCard(item, index = 0, total = 0) {
             ${escapeHtml(item.titulo || "Sin titulo")}
           </h3>
             <p class="bitacora-card__date">
-              ${escapeHtml(formatDisplayDate(item.fechaClase || item.createdAt))}
+              ${escapeHtml(formatDisplayDate(item.fechaClase || item.createdAt))}${item.horaClase ? ` · ${escapeHtml(normalizeClassTime(item.horaClase))}` : ""}
             </p>
             ${
               authorName
@@ -3522,6 +3938,7 @@ function renderBitacoraCard(item, index = 0, total = 0) {
       }
 
       <div class="bitacora-card__content">
+        ${renderDiagnosis(item.metadata?.initialDiagnoses?.[currentEditorStudentKey] || diagnosisForStudent(item.metadata?.initialDiagnosis, currentEditorStudentKey), escapeHtml)}
         ${renderBitacoraStructuredSections(structuredContent)}
       </div>
 
@@ -3595,10 +4012,11 @@ function renderBitacoraCard(item, index = 0, total = 0) {
 
 function renderGroupSelectionBlocks(student) {
   const draft = getDraftForContext(student);
-  const allStudents = getAllStudentsFromState(getState());
+  const searchValue = viewRoot?.querySelector("#group-students-search")?.value || "";
+  const allStudents = normalizeText(searchValue).trim().length >= 2
+    ? getAllStudents()
+    : getDraftStudentRecords(draft, student);
   const selected = getSelectedStudentsForDraft(draft, student, allStudents);
-  const searchValue =
-    viewRoot?.querySelector("#group-students-search")?.value || "";
 
   const selectedContainer = viewRoot?.querySelector("#group-selected-students");
   const resultsContainer = viewRoot?.querySelector("#group-students-results");
@@ -3620,7 +4038,24 @@ function renderGroupSelectionBlocks(student) {
   }
 
   renderStudentOverridesBlock(student);
+  renderDiagnosisForm(student);
   toggleGroupModeBlock(draft.mode === CONFIG.modes.group);
+}
+
+function renderGroupSearchResults(student) {
+  const resultsContainer = viewRoot?.querySelector("#group-students-results");
+  if (!resultsContainer) return;
+
+  const draft = getDraftForContext(student);
+  const allStudents = getAllStudents();
+  const selected = getSelectedStudentsForDraft(draft, student, allStudents);
+  const searchValue = viewRoot?.querySelector("#group-students-search")?.value || "";
+
+  resultsContainer.innerHTML = renderGroupStudentsResults(
+    allStudents,
+    selected,
+    searchValue
+  );
 }
 
 function renderStudentOverridesBlock(student, { force = false } = {}) {
@@ -3632,7 +4067,7 @@ function renderStudentOverridesBlock(student, { force = false } = {}) {
   const selectedStudents = getSelectedStudentsForDraft(
     draft,
     student,
-    getAllStudentsFromState(getState())
+    getDraftStudentRecords(draft, student)
   );
 
   container.innerHTML = renderStudentOverridesEditor(
@@ -3882,6 +4317,11 @@ function renderSelectedStudentsChips(
             })
         )
         .join("")}
+      ${
+        selectedStudents.length > 1
+          ? `<p class="field__hint">Al guardar, esta clase quedará en el historial y contará para los ${selectedStudents.length} estudiantes seleccionados.</p>`
+          : ""
+      }
     </div>
   `;
 }
@@ -3959,7 +4399,7 @@ function getProcessLabelForStudentOverride(item = {}, studentId = "", processKey
   const safeProcessKey = toStringSafe(processKey);
   if (!safeProcessKey) return "";
 
-  const allStudents = getAllStudentsFromState(getState());
+  const allStudents = getAllStudents();
   const student = findStudentById(allStudents, studentId);
   const process = student ? resolveStudentProcess(student, safeProcessKey) : null;
   return (
@@ -4063,11 +4503,18 @@ function renderGroupStudentsResults(
   `;
 }
 
-function addStudentToGroupDraft(primaryStudent, studentId) {
+async function addStudentToGroupDraft(primaryStudent, studentId) {
   const safeStudentId = toStringSafe(studentId);
   if (!safeStudentId) return;
 
-  const allStudents = getAllStudentsFromState(getState());
+  try {
+    const profile = await getStudentProfile(safeStudentId);
+    if (profile) updateStudentProfile(profile);
+  } catch (error) {
+    console.warn("No se pudo resolver proceso del integrante:", safeStudentId, error);
+  }
+
+  const allStudents = getAllStudents();
   const currentDraft = getDraftForContext(primaryStudent);
   const selected = getSelectedStudentsForDraft(currentDraft, primaryStudent, allStudents);
   const exists = selected.some((item) => item.id === safeStudentId);
@@ -4098,6 +4545,7 @@ function addStudentToGroupDraft(primaryStudent, studentId) {
 
   currentEditorMode = CONFIG.modes.group;
   syncModeInputs();
+  return true;
 }
 
 function removeStudentFromGroupDraft(primaryStudent, studentId) {
@@ -4107,7 +4555,7 @@ function removeStudentFromGroupDraft(primaryStudent, studentId) {
   const primaryId = getStudentIdentity(primaryStudent);
   if (safeStudentId === primaryId) return;
 
-  const allStudents = getAllStudentsFromState(getState());
+  const allStudents = getAllStudents();
   const currentDraft = getDraftForContext(primaryStudent);
   const selected = getSelectedStudentsForDraft(currentDraft, primaryStudent, allStudents);
 
@@ -4173,6 +4621,16 @@ function syncModeInputs() {
   toggleGroupModeBlock(draftMode === CONFIG.modes.group);
 }
 
+function getDraftStudentRecords(draft, primaryStudent) {
+  const ids = normalizeStudentIds([
+    ...(draft?.studentIds || []),
+    ...(draft?.studentRefs || []).map((item) => item.id),
+    getStudentIdentity(primaryStudent),
+  ]);
+  return ids.map((id) => getCachedStudentById(id) ||
+    (id === getStudentIdentity(primaryStudent) ? primaryStudent : null)).filter(Boolean);
+}
+
 function getSelectedStudentsForDraft(draft, primaryStudent, allStudents = []) {
   const primary = mapStudentForSelection(primaryStudent);
   const mode = getAllowedMode(draft?.mode);
@@ -4181,7 +4639,7 @@ function getSelectedStudentsForDraft(draft, primaryStudent, allStudents = []) {
   const resultMap = new Map();
 
   if (primary?.id && !isGroupPlaceholderId(primary.id)) {
-    resultMap.set(primary.id, primary);
+    resultMap.set(getStudentSelectionKey(primary), primary);
   }
 
   refsFromDraft.forEach((item) => {
@@ -4191,27 +4649,25 @@ function getSelectedStudentsForDraft(draft, primaryStudent, allStudents = []) {
       (student) => getStudentIdentity(student) === item.id
     );
 
-    resultMap.set(
-      item.id,
-      matched ? mapStudentForSelection(matched) : mapSelectionFromRef(item)
-    );
+    const resolved = matched ? mapStudentForSelection(matched) : mapSelectionFromRef(item);
+    resultMap.set(getStudentSelectionKey(resolved), resolved);
   });
 
   selectedIds.forEach((id) => {
-    if (resultMap.has(id)) return;
-
     const matched = allStudents.find(
       (student) => getStudentIdentity(student) === id
     );
 
     if (matched) {
-      resultMap.set(id, mapStudentForSelection(matched));
+      const resolved = mapStudentForSelection(matched);
+      resultMap.set(getStudentSelectionKey(resolved), resolved);
     } else {
-      resultMap.set(id, {
+      const resolved = {
         id,
         name: id,
         document: "",
-      });
+      };
+      resultMap.set(getStudentSelectionKey(resolved), resolved);
     }
   });
 
@@ -4244,48 +4700,38 @@ function mapSelectionFromRef(ref) {
   };
 }
 
+function getStudentSelectionKey(student = {}) {
+  const academicRecordId = toStringSafe(student.academicRecordId);
+  if (academicRecordId) return `academic:${academicRecordId}`;
+
+  const aliases = normalizeStudentIds(student.linkedStudentIds || []).sort();
+  if (aliases.length) return `aliases:${aliases.join("|")}`;
+
+  return `id:${toStringSafe(student.id)}`;
+}
+
 /**
- * Decide si una bitacora corresponde al proceso activo seleccionado.
- * A diferencia de la version anterior, las bitacoras grupales NO se saltan
- * el filtro: tambien deben coincidir con el proceso activo (por processKey o,
- * en bitacoras antiguas sin processKey, por datos del proceso normalizados).
+ * Decide si una bitácora corresponde al proceso activo DEL estudiante abierto.
+ * En una grupal, el proceso superior es solo el del principal; los demás se
+ * resuelven desde studentOverrides para que su misma clase no desaparezca.
  */
-function bitacoraMatchesActiveProcess(item, selectedProcess) {
+function bitacoraMatchesActiveProcess(item, selectedProcess, studentOrRef) {
   const safeProcessKey = toStringSafe(currentEditorProcessKey);
-  const selectedDetail = normalizeText(
-    selectedProcess?.detalle || selectedProcess?.label || ""
-  );
+  const studentIds =
+    studentOrRef && typeof studentOrRef === "object"
+      ? getStudentLinkedIds(studentOrRef)
+      : [toStringSafe(studentOrRef)];
 
-  // Sin proceso activo claro: no se filtra (se muestra todo el historial).
-  if (!safeProcessKey && !selectedDetail) return true;
-
-  const itemProcessKey = toStringSafe(
-    item?.process?.processKey || item?.processKey
-  );
-
-  // Si hay processKey en ambos lados, la comparacion es estricta.
-  if (safeProcessKey && itemProcessKey) {
-    return itemProcessKey === safeProcessKey;
-  }
-
-  // Bitacora antigua sin processKey: comparar por datos del proceso.
-  if (!selectedDetail) {
-    // Hay proceso activo con key, pero el item no tiene key ni con que comparar.
-    return false;
-  }
-
-  const itemDetails = [
-    item?.process?.processLabel,
-    item?.process?.label,
-    item?.process?.programa,
-    item?.process?.detalle,
-    item?.process?.area,
-  ]
-    .flatMap((value) => String(value || "").split(/,|;|\n/g))
-    .map((value) => normalizeText(value))
-    .filter(Boolean);
-
-  return itemDetails.includes(selectedDetail);
+  return bitacoraMatchesStudentProcess(item, {
+    studentIds,
+    processKey: safeProcessKey,
+    processDetails: [
+      selectedProcess?.detalle,
+      selectedProcess?.label,
+      selectedProcess?.arte,
+    ],
+    normalize: normalizeText,
+  });
 }
 
 /**
@@ -4332,25 +4778,21 @@ function getBitacorasFromState(studentOrRef) {
       : null;
 
   const rawItems = getRawBitacorasFromState(studentOrRef);
+  if (showAllHistoryProcesses || !toStringSafe(currentEditorProcessKey)) {
+    return rawItems;
+  }
+
   return rawItems.filter((item) =>
-    bitacoraMatchesActiveProcess(item, selectedProcess)
+    bitacoraMatchesActiveProcess(item, selectedProcess, studentOrRef)
   );
 }
 
 function isGroupBitacoraForStudent(item = {}, studentRef = "", fallbackId = "") {
-  const studentIds = normalizeStudentIds(item.studentIds || [item.studentId]);
-  const studentRefs = normalizeStudentRefs(item.studentRefs || []);
-  const safeStudentRef = toStringSafe(studentRef);
-  const safeFallbackId = toStringSafe(fallbackId);
-  const belongsToStudent =
-    (safeStudentRef && studentIds.includes(safeStudentRef)) ||
-    (safeFallbackId && studentIds.includes(safeFallbackId));
-  const isGroup =
-    item.mode === CONFIG.modes.group ||
-    studentIds.length > 1 ||
-    studentRefs.length > 1;
-
-  return Boolean(isGroup && belongsToStudent);
+  const aliases = [studentRef, fallbackId].map(toStringSafe).filter(Boolean);
+  return (
+    isGroupBitacora(item) &&
+    getBitacoraParticipantIds(item).some((id) => aliases.includes(id))
+  );
 }
 
 function getStudentFromState(state, preferredStudentRef = null) {
@@ -4560,6 +5002,20 @@ function isVideoAttachment(file = {}) {
   return /\.(mp4|webm|ogg|mov|m4v)$/i.test(String(file?.name || file?.url || ""));
 }
 
+function isAudioAttachment(file = {}) {
+  const mime = getFileMimeType(file);
+  if (mime.startsWith("audio/")) return true;
+  return /\.(mp3|m4a|aac|wav|ogg|webm)$/i.test(String(file?.name || file?.url || ""));
+}
+
+function getAttachmentTypeLabel(file = {}) {
+  if (isAudioAttachment(file)) return "Audio";
+  if (isVideoAttachment(file)) return "Video";
+  if (isImageAttachment(file)) return "Imagen";
+  if (getFileMimeType(file) === "application/pdf") return "Documento PDF";
+  return "Archivo";
+}
+
 function renderFileThumbnail(file = {}, className = "") {
   const url = getRenderableFileUrl(file);
   if (!url) {
@@ -4572,6 +5028,10 @@ function renderFileThumbnail(file = {}, className = "") {
 
   if (isVideoAttachment(file)) {
     return `<video class="${escapeHtml(className)}" src="${escapeHtml(url)}" muted playsinline preload="metadata" aria-label="${escapeHtml(file?.name || "Video adjunto")}"></video>`;
+  }
+
+  if (isAudioAttachment(file)) {
+    return `<div class="${escapeHtml(className)} file-chip__audio-icon" aria-hidden="true">🎙️</div>`;
   }
 
   return `<div class="${escapeHtml(className)} is-empty" aria-hidden="true">ðŸ“Ž</div>`;
@@ -4639,6 +5099,10 @@ function getRequestedModeFromPayload(payload) {
   const rawMode = toStringSafe(payload?.mode);
   if (!rawMode) return "";
   return getAllowedMode(rawMode);
+}
+
+function getRequestedBitacoraIdFromPayload(payload) {
+  return toStringSafe(payload?.editBitacoraId || payload?.bitacoraId);
 }
 
 function getRequestedProcessFromPayload(payload) {
@@ -4772,6 +5236,7 @@ function buildMusicalaEditorMarkup({
             </header>
 
             <form id="bitacora-form" class="bitacora-form" novalidate>
+              <div id="initial-diagnosis-form"></div>
               <fieldset class="field field--radio-group editor-mode-strip">
                 <legend class="field__label">Tipo de registro</legend>
                 ${
@@ -4835,6 +5300,16 @@ function buildMusicalaEditorMarkup({
                     value="${escapeHtml(draft.fechaClase || getTodayDate())}"
                   />
                 </label>
+                <div class="field">
+                  <span class="field__label">Hora de clase</span>
+                  <input
+                    id="bitacora-hora"
+                    name="horaClase"
+                    type="time"
+                    class="field__input"
+                    value="${escapeHtml(normalizeClassTime(draft.horaClase))}"
+                  />
+                </div>
 
                 ${renderMultiValueField({
                   key: "docentes",
@@ -4907,8 +5382,8 @@ function buildMusicalaEditorMarkup({
                 })}
               </div>
 
-              <label class="field">
-                <span class="field__label">Tareas / Observaciones</span>
+              <label class="field field--observaciones">
+                <span class="field__label"><span class="field-ic" aria-hidden="true">📝</span> Tareas / Observaciones</span>
                 <textarea
                   id="bitacora-tareas"
                   name="tareas"
@@ -4963,7 +5438,7 @@ function buildMusicalaEditorMarkup({
 
               <div class="editor-form-grid editor-form-grid--2">
                 <label class="field">
-                  <span class="field__label">Archivos / Imagenes (opcional)</span>
+                  <span class="field__label">Fotos, imágenes, documentos y audios (opcional)</span>
                   <input
                     id="bitacora-archivos"
                     name="archivos"
@@ -4971,8 +5446,8 @@ function buildMusicalaEditorMarkup({
                     class="field__input"
                     multiple
                     accept="image/*,application/pdf,audio/*"
-                    capture="environment"
                   />
+                  <small class="field__hint">Aquí puedes subir fotos, imágenes, archivos PDF o audios que ya tengas guardados.</small>
                 </label>
                 <label class="field">
                   <span class="field__label">Videos (opcional)</span>
@@ -4983,10 +5458,21 @@ function buildMusicalaEditorMarkup({
                     class="field__input"
                     multiple
                     accept="video/*"
-                    capture="environment"
                   />
+                  <small class="field__hint">Aquí puedes subir videos desde tu celular o computador.</small>
                 </label>
               </div>
+
+              <section class="audio-recorder" aria-labelledby="audio-recorder-title">
+                <div>
+                  <p id="audio-recorder-title" class="audio-recorder__title">¿Quieres grabar un audio ahora?</p>
+                  <p id="audio-recorder-status" class="audio-recorder__status">Pulsa “Grabar audio”, permite el micrófono y luego “Detener”. Quedará adjunto para guardar con la bitácora.</p>
+                </div>
+                <div class="audio-recorder__actions">
+                  <button type="button" class="btn btn--primary" id="bitacora-audio-start-btn">● Grabar audio</button>
+                  <button type="button" class="btn btn--ghost" id="bitacora-audio-stop-btn" disabled>Detener grabación</button>
+                </div>
+              </section>
 
               <div id="bitacora-files-preview" class="files-preview">
                 ${renderFilesPreview(draft.archivos || [])}
@@ -5009,7 +5495,7 @@ function buildMusicalaEditorMarkup({
                 </div>
                 <div class="editor-form__actions">
                   <button type="button" class="btn btn--ghost" id="bitacora-reset-btn">
-                    Limpiar
+                    🧹 Limpiar
                   </button>
                   <button
                     type="submit"
@@ -5019,7 +5505,7 @@ function buildMusicalaEditorMarkup({
                     ${!isAuthenticated ? 'data-disabled-by-access="true"' : ""}
                     aria-busy="false"
                   >
-                    Guardar bitacora
+                    💾 Guardar bitácora
                   </button>
                 </div>
               </div>
@@ -5033,6 +5519,9 @@ function buildMusicalaEditorMarkup({
                 <h2 class="panel-header__title" id="bitacoras-history-title">Bitacoras registradas (${escapeHtml(activeProcessLabel)})</h2>
               </div>
               <div class="editor-history__actions">
+                <button type="button" class="btn btn--ghost btn--sm" id="bitacora-history-scope-btn">
+                  Solo este proceso
+                </button>
                 <button type="button" class="btn btn--ghost btn--sm" id="bitacora-print-btn">
                   Imprimir historial
                 </button>
@@ -5043,7 +5532,7 @@ function buildMusicalaEditorMarkup({
             </header>
             ${renderHistorySearchControl(currentHistorySearchQuery)}
             <div id="bitacoras-history">
-              ${renderBitacorasHistory(bitacoras, isLoading, config, isAuthenticated, currentHistorySearchQuery, { hasActiveProcess: Boolean(toStringSafe(currentEditorProcessKey)), totalForStudent: getRawBitacorasFromState(student).length })}
+              ${renderBitacorasHistory(bitacoras, isLoading, config, isAuthenticated, currentHistorySearchQuery, { hasActiveProcess: !showAllHistoryProcesses && Boolean(toStringSafe(currentEditorProcessKey)), totalForStudent: getRawBitacorasFromState(student).length })}
             </div>
           </section>
         </main>
@@ -5298,7 +5787,7 @@ function uniqueByNormalized(values = []) {
 // localStorage con el uid/email del usuario autenticado, para que en equipos
 // compartidos cada docente vea arriba sus propios items frecuentes.
 function getRecentPickersStorageKey() {
-  const user = getState()?.auth?.user || null;
+  const user = getSlice("auth")?.user || null;
   const owner = toStringSafe(user?.uid || user?.email).toLowerCase();
   return owner ? `${RECENT_PICKERS_KEY}__${owner}` : RECENT_PICKERS_KEY;
 }
@@ -5402,11 +5891,16 @@ function prioritizePickerOptions(key, options = []) {
 }
 
 function getDraftTeachers(draft = {}, structured = {}, student = {}) {
-  return normalizeListValues([
-    ...(Array.isArray(draft.docentes) ? draft.docentes : []),
-    draft.docente,
-    structured.docente,
-  ]);
+  // `draft.docentes` es la fuente estructurada. `draft.docente` y el texto
+  // DOCENTE: son compatibilidad con registros antiguos; no se deben sumar a
+  // una lista existente porque esa combinación se duplicaba en cada render.
+  const selected = normalizeTeacherValues(draft.docentes, { splitCommas: true });
+  if (selected.length) return selected;
+
+  return normalizeTeacherValues(
+    [draft.docente, structured.docente],
+    { splitCommas: true }
+  );
 }
 
 function renderDatalist(id, values = []) {
@@ -5651,7 +6145,9 @@ function renderStudentOverrideCard(student, override, catalogOptions = {}) {
           <span class="student-override-card__switch-state">${selectedOverride.enabled ? "Activada" : "Desactivada"}</span>
         </button>
       </div>
-      <div class="student-override-card__body ${selectedOverride.enabled ? "" : "is-hidden"}">
+      ${
+        selectedOverride.enabled
+          ? `<div class="student-override-card__body">
         <label class="field field--compact">
           <span class="field__label">Observacion / tarea personalizada</span>
           <textarea
@@ -5670,7 +6166,9 @@ function renderStudentOverrideCard(student, override, catalogOptions = {}) {
           ${renderStudentOverrideField(studentId, "componenteTeorico", "Componente teorico", "Temas o refuerzos...", selectedOverride.componenteTeorico, catalogOptions.componenteTeorico)}
         </div>
         ${renderStudentOverrideField(studentId, "componenteObras", "Componente de obras", "Obras o repertorio especifico...", selectedOverride.componenteObras, catalogOptions.componenteObras)}
-      </div>
+      </div>`
+          : ""
+      }
     </article>
   `;
 }
@@ -5853,6 +6351,8 @@ const AREA_KEY_SYNONYMS = [
       "ceramica",
       "modelado",
       "manualidades",
+      "manual",
+      "manuales",
     ],
   },
   {
@@ -5892,8 +6392,11 @@ function resolveCanonicalArea(value) {
 // filtrar: todo lo que sea de Musica aplica a cualquier proceso de Musica, lo de
 // Danza/Baile a cualquier proceso de danza, y asi sucesivamente.
 function getAreaCatalogKeys(process = {}, student = {}) {
-  // 1) Primero el area macro declarada explicitamente.
-  const macroValues = [process?.arte, process?.area, student?.area];
+  // 1) El proceso activo manda. Algunos estudiantes conservan en `student.area`
+  // un area historica (por ejemplo Música) aunque el proceso actual sea Artes
+  // manuales; mezclar ambos catalogos vuelve a mostrar opciones equivocadas.
+  const processMacroValues = [process?.arte, process?.area];
+  const studentMacroValues = [student?.area];
   // 2) Como respaldo, instrumento/programa/detalle (por si no hay area macro).
   const detailValues = [
     process?.instrumento,
@@ -5904,7 +6407,13 @@ function getAreaCatalogKeys(process = {}, student = {}) {
   ];
 
   const fromMacro = new Set();
-  macroValues.forEach((value) => {
+  processMacroValues.forEach((value) => {
+    const canonical = resolveCanonicalArea(value);
+    if (canonical) fromMacro.add(canonical);
+  });
+  if (fromMacro.size) return [...fromMacro];
+
+  studentMacroValues.forEach((value) => {
     const canonical = resolveCanonicalArea(value);
     if (canonical) fromMacro.add(canonical);
   });
@@ -5918,7 +6427,7 @@ function getAreaCatalogKeys(process = {}, student = {}) {
   if (fromDetail.size) return [...fromDetail];
 
   // 3) Sin coincidencia con las 4 areas: usar las claves crudas (compatibilidad).
-  return uniqueByNormalized([...macroValues, ...detailValues]).map((value) =>
+  return uniqueByNormalized([...processMacroValues, ...studentMacroValues, ...detailValues]).map((value) =>
     normalizeText(value)
   );
 }
@@ -5993,6 +6502,17 @@ function matchesAreaCatalogKey(name, areaKeys = []) {
       areaKey.includes(normalizedName) ||
       normalizedName.includes(areaKey);
   });
+}
+
+function normalizeClassTime(value) {
+  const match = String(value || "").trim().match(/^(\d{1,2}):(\d{2})/);
+  if (!match) return "";
+
+  const hours = Number(match[1]);
+  const minutes = Number(match[2]);
+  if (hours > 23 || minutes > 59) return "";
+
+  return `${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}`;
 }
 
 function buildAutoTitle(student, fechaClase = "", draft = null) {
@@ -6174,6 +6694,16 @@ function normalizeListValues(values = []) {
   ];
 }
 
+function normalizeTeacherValues(values = [], { splitCommas = false } = {}) {
+  const raw = normalizeListValues(values);
+  const entries = splitCommas
+    ? raw.flatMap((value) => value.split(/\s*,\s*/g))
+    : raw;
+  // Se compara sin acentos/mayúsculas para impedir, por ejemplo, que
+  // “Sanchez” y “Sánchez” se acumulen como docentes diferentes.
+  return uniqueByNormalized(entries);
+}
+
 function buildEmptyStudentOverride() {
   return {
     enabled: false,
@@ -6260,6 +6790,10 @@ function cleanupView() {
     clearTimeout(groupSearchDebounceTimer);
     groupSearchDebounceTimer = null;
   }
+  if (historySearchDebounceTimer) {
+    clearTimeout(historySearchDebounceTimer);
+    historySearchDebounceTimer = null;
+  }
 
   viewRoot = null;
   currentNavigateTo = null;
@@ -6268,4 +6802,65 @@ function cleanupView() {
   currentEditorMode = CONFIG?.modes?.individual || "individual";
   currentEditorProcessKey = "";
   currentEditingBitacoraId = "";
+  currentEditingUpdatedAt = 0;
+}
+
+const diagnosisHistories = new Map();
+const diagnosisHistoryRequests = new Map();
+function diagnosisStudents(student) {
+  return getSelectedStudentsForDraft(getDraftForContext(student), student, getDraftStudentRecords(getDraftForContext(student), student))
+    .filter(ref => !isGroupPlaceholderId(ref.id));
+}
+async function ensureDiagnosisHistories(student) {
+  await Promise.all(diagnosisStudents(student).map(ref => {
+    if (ref.id === getStudentIdentity(student) || diagnosisHistories.has(ref.id)) return;
+    if (!diagnosisHistoryRequests.has(ref.id)) {
+      const record = getCachedStudentById(ref.id) || ref;
+      const ids = normalizeStudentIds([ref.id, ...(record.linkedStudentIds || [])]);
+      const request = getBitacorasByStudentIds(ids).then(rows => {
+        diagnosisHistories.set(ref.id, rows);
+      }).finally(() => diagnosisHistoryRequests.delete(ref.id));
+      diagnosisHistoryRequests.set(ref.id, request);
+    }
+    return diagnosisHistoryRequests.get(ref.id);
+  }));
+}
+function diagnosisNeededFor(ref, student) {
+  const draft = getDraftForContext(student);
+  if (currentEditingBitacoraId) return Boolean(draft.initialDiagnoses?.[ref.id]);
+  if (getState()?.bitacoras?.loading) return false;
+  const rows = ref.id === getStudentIdentity(student) ? getRawBitacorasFromState(student) : diagnosisHistories.get(ref.id);
+  return Array.isArray(rows) && rows.length === 0;
+}
+function renderDiagnosisForm(student) {
+  const container = viewRoot?.querySelector("#initial-diagnosis-form");
+  if (!container) return;
+  const refs = diagnosisStudents(student);
+  if (refs.some(ref => ref.id !== getStudentIdentity(student) && !diagnosisHistories.has(ref.id))) {
+    ensureDiagnosisHistories(student).then(() => { if (viewRoot?.contains(container)) renderDiagnosisForm(student); })
+      .catch(() => { container.innerHTML = '<p role="alert">No se pudo comprobar el historial para el diagnóstico. Vuelve a intentar guardar.</p>'; });
+  }
+  const pending = refs.filter(ref => diagnosisNeededFor(ref, student));
+  const signature = pending.map(ref => ref.id).join("|");
+  const draft = getDraftForContext(student);
+  if (container.dataset.signature === signature) {
+    for (const input of container.querySelectorAll("[data-diagnosis-field]")) {
+      if (document.activeElement !== input) input.value = draft.initialDiagnoses?.[input.dataset.diagnosisStudent]?.[input.dataset.diagnosisField] || "";
+    }
+    return;
+  }
+  container.dataset.signature = signature;
+  container.innerHTML = pending.map(ref => `<section class="panel initial-diagnosis-form__section"><h3>Diagnóstico inicial · ${escapeHtml(ref.name || ref.id)}</h3>
+    <p>Primera bitácora del estudiante. Registra su punto de partida y completa también los campos habituales de la clase de hoy. Si ya estudiaba con nosotros, describe su situación actual. Para aspectos no observados escribe “Por explorar”.</p>
+    ${DIAGNOSIS_FIELDS.map(([key, label]) => `<label class="field"><span class="field__label">${label}</span><textarea class="field__textarea" style="min-height:88px" data-diagnosis-student="${escapeHtml(ref.id)}" data-diagnosis-field="${key}" rows="2" maxlength="2000" required>${escapeHtml(draft.initialDiagnoses?.[ref.id]?.[key] || "")}</textarea></label>`).join("")}
+    <p>Continúa con el registro habitual de la clase ↓</p></section>`).join("");
+}
+function readDiagnosisForm(student, draft) {
+  const diagnoses = currentEditingBitacoraId ? { ...(draft.initialDiagnoses || {}) } : {};
+  for (const ref of diagnosisStudents(student).filter(ref => diagnosisNeededFor(ref, student))) {
+    diagnoses[ref.id] = { schemaVersion: 1, studentId: ref.id,
+      ...Object.fromEntries(DIAGNOSIS_FIELDS.map(([key]) => [key,
+        String(viewRoot?.querySelector(`[data-diagnosis-student="${CSS.escape(ref.id)}"][data-diagnosis-field="${key}"]`)?.value ?? draft.initialDiagnoses?.[ref.id]?.[key] ?? "").trim().slice(0, 2000)])) };
+  }
+  return diagnoses;
 }

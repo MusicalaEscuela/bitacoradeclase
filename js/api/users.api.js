@@ -1,4 +1,5 @@
 import {
+  callFunction,
   collection,
   db,
   doc,
@@ -6,8 +7,10 @@ import {
   getDocs,
   limit,
   query,
+  serverTimestamp,
+  setDoc,
   where,
-} from "../firebase.client.js";
+} from "../firebase.client.js?v=20261009.1";
 import { toStringSafe } from "../utils/shared.js";
 
 const USERS_COLLECTION = "users";
@@ -54,6 +57,7 @@ function normalizeUserAccess(docSnap) {
     source: toStringSafe(data.source),
     syncOrigin: toStringSafe(data.syncOrigin),
     statusSource: toStringSafe(data.statusSource),
+    teacherAccessManaged: data.teacherAccessManaged === true,
   };
 }
 
@@ -120,7 +124,7 @@ async function listAllUserAccessProfiles() {
   return dedupeUserAccessProfiles(snapshot.docs.map(normalizeUserAccess));
 }
 
-export async function getUserAccessProfile(authUser = null) {
+async function getLegacyUserAccessProfile(authUser = null) {
   const uid = toStringSafe(authUser?.uid);
   const email = normalizeAccessEmail(authUser?.email);
 
@@ -150,6 +154,21 @@ export async function getUserAccessProfile(authUser = null) {
   return null;
 }
 
+// HUB is authoritative for teaching access. Existing administrative profiles
+// retain their local scope; a cached teacher profile never grants fallback access.
+export async function getUserAccessProfile(authUser = null) {
+  const local = await getLegacyUserAccessProfile(authUser);
+  const adminRoles = new Set(['admin','administrator','administrador','administradora','administrative','administrativo','administrativa','direction','direccion','dirección']);
+  if (local && adminRoles.has(local.role) && local.active !== false) return local;
+  try {
+    const result = await callFunction('resolveHubStaffAccess', {}, {timeout:60000});
+    return result?.profile || null;
+  } catch (error) {
+    if (isPermissionDeniedError(error)) return null;
+    throw error;
+  }
+}
+
 export async function listStudentAccessUsers() {
   const users = await listAllUserAccessProfiles();
 
@@ -158,4 +177,51 @@ export async function listStudentAccessUsers() {
     .sort((a, b) =>
       a.displayName.localeCompare(b.displayName, "es", { sensitivity: "base" })
     );
+}
+
+/**
+ * Mantiene sincronizado el acceso docente con el catálogo administrado en
+ * app_config/catalogos. Solo se invoca desde una sesión administrativa.
+ */
+export async function saveTeacherAccessProfile(teacher = {}, actor = null) {
+  const email = normalizeAccessEmail(teacher.email);
+  if (!email) return { skipped: true, reason: "missing-email" };
+
+  const ref = doc(db, USERS_COLLECTION, buildUserAccessDocId(email));
+  const existingSnapshot = await getDoc(ref);
+  const existing = existingSnapshot.exists() ? normalizeUserAccess(existingSnapshot) : null;
+
+  // Nunca convertir un perfil administrativo existente en docente por efecto
+  // de sincronizar el catálogo.
+  if (existing && normalizeAccessEmail(existing.role) === "admin") {
+    return { email, skipped: true, reason: "admin-profile" };
+  }
+
+  // Los perfiles históricos que ya conceden acceso no se reescriben ni se
+  // migran automáticamente; solo los perfiles creados por este administrador
+  // quedan bajo el nuevo contrato de sincronización.
+  if (existing && existing.teacherAccessManaged !== true) {
+    return { email, skipped: true, reason: "legacy-profile" };
+  }
+
+  const now = serverTimestamp();
+  const existingRole = normalizeAccessEmail(existing?.role);
+  const payload = {
+    email,
+    role: ["teacher", "docente", "profesor", "profesora"].includes(existingRole)
+      ? existingRole
+      : "docente",
+    active: teacher.activo !== false,
+    teacherAccessManaged: true,
+    displayName: toStringSafe(teacher.nombre || teacher.alias || email),
+    linkedBy: normalizeAccessEmail(actor?.email),
+    updatedAt: now,
+  };
+
+  if (!existingSnapshot.exists()) {
+    payload.linkedAt = now;
+  }
+
+  await setDoc(ref, payload, { merge: true });
+  return { email, created: !existingSnapshot.exists(), updated: true };
 }

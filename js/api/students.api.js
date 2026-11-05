@@ -1,9 +1,10 @@
-import { CONFIG, getApiUrl, getStudentsCollectionName } from "../config.js";
+import { CONFIG, getApiUrl, getStudentsCollectionName } from "../config.js?v=20261009.1";
 import {
   collection,
   db,
   doc,
   getDoc,
+  getDocFromServer,
   getDocs,
   limit,
   normalizeTimestamps,
@@ -13,7 +14,8 @@ import {
   updateDoc,
   where,
   writeBatch,
-} from "../firebase.client.js";
+  callFunction,
+} from "../firebase.client.js?v=20261009.1";
 import {
   isPlainObject,
   normalizeText,
@@ -23,8 +25,9 @@ import {
 import {
   getLogicalStudentLinkedIds,
   resolveLogicalStudents,
-} from "../utils/student-resolver.js?v=20260713.3";
-import { listStudentIdentityLinkRecords } from "./identity-links.api.js?v=20260713.3";
+} from "../utils/student-resolver.js?v=20260926.1";
+import { listStudentIdentityLinkRecords } from "./identity-links.api.js?v=20260731.2";
+import { buildStudentSearchText, matchesStudentSearchText } from "../utils/student-search.js?v=20261010.1";
 
 const DEFAULT_TIMEOUT =
   Number.isFinite(CONFIG?.api?.timeoutMs) && CONFIG.api.timeoutMs > 0
@@ -32,8 +35,12 @@ const DEFAULT_TIMEOUT =
     : 20000;
 
 const STUDENTS_COLLECTION = getStudentsCollectionName();
+const STUDENT_IDENTITY_LINKS_COLLECTION = "student_identity_links";
 const FIRESTORE_BATCH_LIMIT = 400;
 let logicalStudentsCache = [];
+let studentsLoadPromise = null;
+let teacherStudentsCache = [];
+let teacherStudentsLoadPromise = null;
 
 function createApiError(message, extra = {}) {
   const error = new Error(message);
@@ -121,19 +128,11 @@ export function isStudentAllowedToLogIn(studentOrStatus) {
 }
 
 /*
-  Criterio central para listas docentes: primero el permiso publicado por RIP
-  (showInTeacherLists); si el estudiante aún no fue sincronizado, se usa la
-  política heredada equivalente.
+  El equipo consulta también expedientes inactivos para cargar historia.
+  Esto no concede acceso al estudiante: isStudentAllowedToLogIn mantiene RIP.
 */
 export function isStudentVisibleForTeachers(student) {
-  const rip = getRipPermissions(student);
-  if (rip && typeof rip.showInTeacherLists === "boolean") {
-    return rip.showInTeacherLists;
-  }
-  if (isPlainObject(student) && typeof student.showInTeacherLists === "boolean") {
-    return student.showInTeacherLists;
-  }
-  return legacyStatusAllows(student);
+  return isPlainObject(student);
 }
 
 export async function updateStudentTeacher(studentId, teacherName = "") {
@@ -183,6 +182,11 @@ export async function updateStudentRepertoire(studentId, repertoire = []) {
   }
 
   const repertorioProceso = normalizeRepertoireForWrite(repertoire);
+  if (repertorioProceso.length > 20) {
+    throw createApiError("El repertorio permite hasta 20 canciones. Quita una antes de agregar otra.", {
+      code: "REPERTOIRE_TOO_LARGE",
+    });
+  }
   const repertorioEscogido = [
     ...new Set(repertorioProceso.map((item) => item.nombre).filter(Boolean)),
   ];
@@ -221,6 +225,29 @@ export async function updateStudentRepertoire(studentId, repertoire = []) {
     await updateDoc(ref, repertoirePayload);
   }
 
+  // A successful write is followed by a server read, never a cached result.
+  try {
+    const refs = [ref];
+    if (canonicalStudentId && canonicalStudentId !== safeStudentId) {
+      refs.push(doc(db, STUDENTS_COLLECTION, canonicalStudentId));
+    }
+    const confirmed = await Promise.all(refs.map((target) => getDocFromServer(target)));
+    for (const saved of confirmed) {
+      const data = saved.data() || {};
+      if (!saved.exists() ||
+        JSON.stringify(data.repertorioEscogido) !== JSON.stringify(repertorioEscogido) ||
+        JSON.stringify(data.repertoire) !== JSON.stringify(repertorioEscogido) ||
+        JSON.stringify(normalizeRepertoireForWrite(data.repertorioProceso || [])) !== JSON.stringify(repertorioProceso) ||
+        JSON.stringify(normalizeRepertoireForWrite(data.repertoireProgress || [])) !== JSON.stringify(repertorioProceso)) {
+        throw new Error("El repertorio leído no coincide con lo enviado.");
+      }
+    }
+  } catch (error) {
+    throw createApiError("Firebase recibió el repertorio, pero no se pudo confirmar su contenido. Recarga la ficha antes de reintentar.", {
+      code: "REPERTOIRE_CONFIRMATION_FAILED", cause: error,
+    });
+  }
+
   return {
     id: safeStudentId,
     studentId: safeStudentId,
@@ -230,6 +257,18 @@ export async function updateStudentRepertoire(studentId, repertoire = []) {
     repertorioProceso,
     repertoireProgress: repertorioProceso,
   };
+}
+
+export async function removeStudentRepertoireItem(studentId, name) {
+  const safeStudentId = normalizeStudentIdentifier(studentId);
+  const nombre = normalizeScalar(name);
+  if (!safeStudentId || !nombre) throw createApiError('Selecciona una canción para eliminar.');
+  const result = await callFunction('generateStudentReport', {operation:'remove-repertoire-work',studentId:safeStudentId,name:nombre});
+  const updated = result.students?.find(student => student.id === safeStudentId);
+  if (!updated || !Array.isArray(updated.repertorioProceso) || updated.repertorioProceso.some(item => normalizeText(item.nombre) === normalizeText(nombre))) {
+    throw createApiError('No se pudo confirmar la eliminación. Recarga el perfil antes de reintentar.');
+  }
+  return {...updated,updatedAt:new Date().toISOString()};
 }
 
 export async function listStudentWorkSuggestions(studentId) {
@@ -251,6 +290,22 @@ export async function resolveStudentWorkSuggestion(suggestionId, status = "acept
     reviewedAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   });
+}
+
+export async function updateStudentWorkSuggestion(suggestionId, values = {}) {
+  const id = normalizeScalar(suggestionId);
+  const nombre = normalizeScalar(values.nombre);
+  const notas = normalizeScalar(values.notas);
+  if (!id || !nombre || nombre.length > 300 || notas.length > 1000) {
+    throw createApiError("Escribe un nombre de hasta 300 caracteres y notas de hasta 1.000 caracteres.");
+  }
+  const ref = doc(db, "student_work_suggestions", id);
+  await updateDoc(ref, { nombre, notas, updatedAt: serverTimestamp() });
+  const snapshot = await getDocFromServer(ref);
+  if (!snapshot.exists() || snapshot.data().nombre !== nombre || snapshot.data().notas !== notas) {
+    throw createApiError("No se pudo confirmar la edición de la sugerencia. Revisa y vuelve a intentar.");
+  }
+  return { id, ...normalizeTimestamps(snapshot.data()) };
 }
 
 function normalizeRepertoireForWrite(repertoire = []) {
@@ -280,6 +335,8 @@ function normalizeRepertoireForWrite(repertoire = []) {
 
     byName.set(key, {
       nombre: rawName,
+      ...(normalizeScalar(item?.processKey || item?.process?.processKey)
+        ? { processKey: normalizeScalar(item?.processKey || item?.process?.processKey) } : {}),
       estado: status,
       prioridad: priority,
       notas: notes,
@@ -351,9 +408,25 @@ export async function updateStudentProcesses(studentId, processes = [], options 
     .map((process, index) => normalizeProcessForWrite(process, index))
     .filter(Boolean);
 
-  const ref = doc(db, STUDENTS_COLLECTION, safeStudentId);
-  const snapshot = await getDoc(ref);
-  if (!snapshot.exists()) {
+  // Un estudiante puede conservar documentos historicos vinculados (por ejemplo,
+  // uno importado desde Sheets y otro creado desde el perfil). Los procesos son
+  // un dato pedagogico compartido: se guardan en todos los ids vinculados para
+  // que el perfil no muestre una version antigua despues de recargar.
+  const linkedStudentIds = Array.from(
+    new Set(
+      [safeStudentId, ...(Array.isArray(options.linkedStudentIds) ? options.linkedStudentIds : [])]
+        .map((id) => normalizeStudentIdentifier(id))
+        .filter(Boolean)
+    )
+  );
+  const records = await Promise.all(
+    linkedStudentIds.map(async (id) => {
+      const ref = doc(db, STUDENTS_COLLECTION, id);
+      return { id, ref, snapshot: await getDoc(ref) };
+    })
+  );
+  const primaryRecord = records.find((record) => record.id === safeStudentId);
+  if (!primaryRecord?.snapshot.exists()) {
     throw createApiError("No se encontro el estudiante en Firebase para actualizar areas.", {
       code: "STUDENT_NOT_FOUND",
       studentId: safeStudentId,
@@ -367,10 +440,19 @@ export async function updateStudentProcesses(studentId, processes = [], options 
     instrumento: normalizeScalar(firstProcess?.detalle),
     programa: normalizeScalar(firstProcess?.label),
     updatedAt: serverTimestamp(),
-    updatedBy: normalizeScalar(options.updatedBy) || "profile_processes",
+    // El marcador fijo permite que la regla autorice esta mutación pedagógica
+    // sin depender de que el estado visual conserve el correo de la sesión.
+    updatedBy: "profile_processes",
   };
 
-  await updateDoc(ref, payload);
+  const existingRecords = records.filter((record) => record.snapshot.exists());
+  if (existingRecords.length === 1) {
+    await updateDoc(existingRecords[0].ref, payload);
+  } else {
+    const batch = writeBatch(db);
+    existingRecords.forEach((record) => batch.update(record.ref, payload));
+    await batch.commit();
+  }
 
   return {
     id: safeStudentId,
@@ -380,6 +462,7 @@ export async function updateStudentProcesses(studentId, processes = [], options 
     area: payload.area,
     instrumento: payload.instrumento,
     programa: payload.programa,
+    linkedStudentIds: existingRecords.map((record) => record.id),
   };
 }
 
@@ -712,19 +795,56 @@ function normalizeStudentRecord(student = {}) {
 
   if (!rawStudentKey) return null;
 
-  const email = normalizeScalar(
+  /*
+    Algunos sincronizadores heredados llegaron a crear documentos cuyo único
+    dato real es un ID técnico (por ejemplo, el nombre usado como ID). No son
+    expedientes y mostrarlos como "Sin nombre" duplica al estudiante válido.
+    Se descartan únicamente si tampoco tienen una identidad visible ni datos
+    académicos; los registros históricos con información siguen intactos.
+  */
+  const rawName = normalizeScalar(
+    normalized.nombre || normalized.name || normalized.estudiante
+  );
+  const rawEmail = normalizeScalar(
     normalized.email ||
       normalized.correo ||
       normalized.correoElectronico ||
       normalized.mail
-  ).toLowerCase();
+  );
+  const rawDocument = normalizeScalar(
+    normalized.documento ||
+      normalized.numeroDocumento ||
+      normalized.identificacion ||
+      normalized.cc
+  );
+  const rawProcesses = Array.isArray(normalized.processes)
+    ? normalized.processes.filter(Boolean)
+    : [];
+  const hasAcademicDetails = [
+    normalized.area,
+    normalized.programa,
+    normalized.instrumento,
+    normalized.modalidad,
+    normalized.docente,
+    normalized.teacher,
+    normalized.acudiente,
+    normalized.responsable,
+  ].some((value) => Boolean(normalizeScalar(value)));
 
-  const processes = Array.isArray(normalized.processes)
-    ? normalized.processes
-        .flatMap((process, index) =>
-          expandProcessRecords(process, rawStudentKey, index)
-        )
-        .filter(Boolean)
+  if (!rawName && !rawEmail && !rawDocument && !rawProcesses.length && !hasAcademicDetails) {
+    return null;
+  }
+
+  const email = rawEmail.toLowerCase();
+
+  const processes = rawProcesses.length
+    ? dedupeExpandedProcesses(
+        rawProcesses
+          .flatMap((process, index) =>
+            expandProcessRecords(process, rawStudentKey, index)
+          )
+          .filter(Boolean)
+      )
     : [];
 
   const firstProcess = processes[0] || null;
@@ -801,6 +921,21 @@ function expandProcessRecords(process = {}, studentKey = "", index = 0) {
     .filter(Boolean);
 }
 
+function dedupeExpandedProcesses(processes = []) {
+  const seen = new Set();
+
+  return processes.filter((process) => {
+    const semanticKey = [process?.arte, process?.detalle]
+      .map(normalizeText)
+      .filter(Boolean)
+      .join("|");
+    const key = semanticKey || toStringSafe(process?.processKey);
+    if (!key || seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
 function matchesStatusFilter(student, statusValue, includeInactive) {
   if (!includeInactive && !isStudentVisibleForTeachers(student)) {
     return false;
@@ -822,27 +957,7 @@ function matchesAreaFilter(student, areaValue) {
 
 function matchesStudentQuery(student, queryValue) {
   if (!queryValue) return true;
-
-  const hayMatch =
-    normalizeText(student.nombre).includes(queryValue) ||
-    normalizeText(student.interesesMusicales).includes(queryValue) ||
-    normalizeText(student.email).includes(queryValue) ||
-    normalizeText(student.docente).includes(queryValue) ||
-    normalizeText(student.acudiente).includes(queryValue) ||
-    normalizeText(student.programa).includes(queryValue) ||
-    normalizeText(student.instrumento).includes(queryValue) ||
-    normalizeText(student.documento).includes(queryValue) ||
-    (Array.isArray(student.processes)
-      ? student.processes.some((process) =>
-          [
-            process.arte,
-            process.detalle,
-            process.label,
-          ].some((value) => normalizeText(value).includes(queryValue))
-        )
-      : false);
-
-  return hayMatch;
+  return matchesStudentSearchText(buildStudentSearchText(student), queryValue);
 }
 
 function sortStudents(students = []) {
@@ -854,29 +969,165 @@ function sortStudents(students = []) {
 }
 
 async function listStudentsFromFirestore() {
-  const [snapshot, identityLinks] = await Promise.all([
-    getDocs(collection(db, STUDENTS_COLLECTION)),
-    listStudentIdentityLinkRecords({ includeReviews: true }),
-  ]);
-  const rawRecords = snapshot.docs.map((docSnap) => ({
-    ...docSnap.data(),
-    __documentId: docSnap.id,
-    id: docSnap.id,
-  }));
-  logicalStudentsCache = resolveLogicalStudents(rawRecords, identityLinks)
-    .map((record) => normalizeStudentRecord(record))
-    .filter(Boolean);
-  return logicalStudentsCache;
+  // Vistas que se abren casi al mismo tiempo (búsqueda, perfil o planeador)
+  // no deben disparar varias lecturas completas de la misma colección.
+  if (studentsLoadPromise) return studentsLoadPromise;
+
+  studentsLoadPromise = (async () => {
+    const [snapshot, identityLinks] = await Promise.all([
+      getDocs(collection(db, STUDENTS_COLLECTION)),
+      listStudentIdentityLinkRecords({ includeReviews: true }),
+    ]);
+    const rawRecords = snapshot.docs.map((docSnap) => ({
+      ...docSnap.data(),
+      __documentId: docSnap.id,
+      id: docSnap.id,
+    }));
+    logicalStudentsCache = resolveLogicalStudents(rawRecords, identityLinks)
+      .map((record) => normalizeStudentRecord(record))
+      .filter(Boolean);
+    return logicalStudentsCache;
+  })();
+
+  try {
+    return await studentsLoadPromise;
+  } finally {
+    studentsLoadPromise = null;
+  }
+}
+
+/** Directorio del equipo, incluidos los expedientes históricos e inactivos. */
+async function listTeacherStudentsFromFirestore(options = {}) {
+  if (options.refresh === true) teacherStudentsCache = [];
+  if (teacherStudentsCache.length) return teacherStudentsCache;
+  if (teacherStudentsLoadPromise) return teacherStudentsLoadPromise;
+
+  // Una lectura compartida, resuelta por identidad: no descargamos cada alias
+  // por separado ni repetimos la consulta al escribir en el buscador.
+  teacherStudentsLoadPromise = listStudentsFromFirestore().then((students) => {
+    teacherStudentsCache = students;
+    return students;
+  });
+  try {
+    return await teacherStudentsLoadPromise;
+  } finally {
+    teacherStudentsLoadPromise = null;
+  }
 }
 
 async function getStudentDocFromFirestore(studentRef) {
   const studentKey = normalizeStudentIdentifier(studentRef);
   if (!studentKey) return null;
 
-  const snapshot = await getDoc(doc(db, STUDENTS_COLLECTION, studentKey));
+  // La ficha se abre por ID para no descargar todo el directorio. Cuando el
+  // documento canónico acaba de ser sincronizado puede no traer todavía sus
+  // datos pedagógicos, aunque sus expedientes vinculados sí los conserven.
+  // Cargamos sólo esos documentos explícitamente confirmados (no la colección
+  // completa) y aplicamos el mismo resolvedor de identidad de la carga total.
+  const [snapshot, linkSnapshot] = await Promise.all([
+    getDoc(doc(db, STUDENTS_COLLECTION, studentKey)),
+    getDoc(doc(db, STUDENT_IDENTITY_LINKS_COLLECTION, studentKey)),
+  ]);
   if (!snapshot.exists()) return null;
 
-  return normalizeStudentRecord({ id: snapshot.id, ...snapshot.data() });
+  // Una bitácora histórica puede abrirse con el ID de un alias. Si ese alias
+  // ya declara su canónico, resolvemos la ficha completa desde el canónico en
+  // lugar de mostrar el alias aislado (que no debe guardar avance propio).
+  const declaredCanonicalId = normalizeStudentIdentifier(
+    snapshot.data()?.canonicalStudentId
+  );
+  if (declaredCanonicalId && declaredCanonicalId !== studentKey) {
+    const [canonicalSnapshot, declaredAliasesSnapshot] = await Promise.all([
+      getDoc(doc(db, STUDENTS_COLLECTION, declaredCanonicalId)),
+      getDocs(
+        query(
+          collection(db, STUDENTS_COLLECTION),
+          where("canonicalStudentId", "==", declaredCanonicalId)
+        )
+      ),
+    ]);
+    if (canonicalSnapshot.exists()) {
+      const declaredRecords = [
+        { id: snapshot.id, ...snapshot.data() },
+        { id: canonicalSnapshot.id, ...canonicalSnapshot.data() },
+        ...declaredAliasesSnapshot.docs.map((item) => ({
+          id: item.id,
+          ...item.data(),
+        })),
+      ];
+      const resolved = resolveLogicalStudents(declaredRecords, [])
+        .map((item) => normalizeStudentRecord(item))
+        .filter(Boolean)
+        .find((item) => item.canonicalStudentId === declaredCanonicalId);
+      if (resolved) return resolved;
+    }
+  }
+
+  const link = linkSnapshot.exists() ? linkSnapshot.data() || {} : {};
+  const linkedStudentIds = Array.isArray(link.linkedStudentIds)
+    ? link.linkedStudentIds.map(normalizeStudentIdentifier).filter(Boolean)
+    : [];
+  const linkedCanonicalId = normalizeStudentIdentifier(link.canonicalStudentId);
+  const hasConfirmedCanonicalLink =
+    normalizeText(link.status) === "confirmed" &&
+    linkedCanonicalId === studentKey &&
+    linkedStudentIds.includes(studentKey);
+
+  if (hasConfirmedCanonicalLink) {
+    const idsToResolve = Array.from(new Set([studentKey, ...linkedStudentIds]));
+    const linkedSnapshots = await Promise.all(
+      idsToResolve.map((id) => getDoc(doc(db, STUDENTS_COLLECTION, id)))
+    );
+    const linkedRecords = linkedSnapshots
+      .filter((item) => item.exists())
+      .map((item) => ({ id: item.id, ...item.data() }));
+    const resolved = resolveLogicalStudents(linkedRecords, [
+      { id: linkSnapshot.id, kind: "link", ...link },
+    ])
+      .map((item) => normalizeStudentRecord(item))
+      .filter(Boolean)
+      .find((item) => item.canonicalStudentId === linkedCanonicalId);
+
+    if (resolved) return resolved;
+  }
+
+  // Algunas consolidaciones antiguas dejaron los alias con
+  // canonicalStudentId, pero sin el documento técnico de enlace del canónico.
+  // Al abrir una ficha, recuperamos únicamente esos alias declarados para no
+  // perder su historial pedagógico ni descargar todo el directorio.
+  const aliasesSnapshot = await getDocs(
+    query(
+      collection(db, STUDENTS_COLLECTION),
+      where("canonicalStudentId", "==", studentKey)
+    )
+  );
+  const aliasRecords = aliasesSnapshot.docs.map((aliasSnapshot) => ({
+    id: aliasSnapshot.id,
+    ...aliasSnapshot.data(),
+  }));
+  if (aliasRecords.length) {
+    const resolved = resolveLogicalStudents(
+      [{ id: snapshot.id, ...snapshot.data() }, ...aliasRecords],
+      []
+    )
+      .map((item) => normalizeStudentRecord(item))
+      .filter(Boolean)
+      .find((item) => item.canonicalStudentId === studentKey);
+
+    if (resolved) return resolved;
+  }
+
+  return normalizeStudentRecord({
+    id: snapshot.id,
+    ...snapshot.data(),
+    ...(hasConfirmedCanonicalLink
+      ? {
+          canonicalStudentId: linkedCanonicalId,
+          linkedStudentIds,
+          identityLinkStatus: "confirmed",
+        }
+      : {}),
+  });
 }
 
 async function getStudentByEmailFromFirestore(email) {
@@ -893,14 +1144,25 @@ async function getStudentByEmailFromFirestore(email) {
 }
 
 /*
-  Lista operativa para docentes usando la consulta indexable publicada por RIP
-  (rip.showInTeacherLists == true). TRANSICIÓN: mientras existan estudiantes
-  sin sincronizar desde RIP, se completa con la carga heredada filtrada por la
-  política equivalente; cuando la migración termine, la rama de fallback se
-  puede retirar y queda solo la consulta indexada.
+  Directorio docente independiente del acceso del estudiante al HUB.
 */
 export async function getTeacherListStudents(options = {}) {
-  return getStudents({ ...options, includeInactive: false });
+  const filters = normalizeStudentQueryOptions({
+    ...options,
+    includeInactive: true,
+  });
+  const students = await listTeacherStudentsFromFirestore({
+    refresh: options.refresh === true,
+  });
+
+  return sortStudents(
+    students.filter(
+      (student) =>
+        matchesStatusFilter(student, filters.estado, filters.includeInactive) &&
+        matchesAreaFilter(student, filters.arte) &&
+        matchesStudentQuery(student, filters.q)
+    )
+  );
 }
 
 export async function getStudents(options = {}) {
@@ -932,6 +1194,12 @@ export async function getStudentsResponse(options = {}) {
 export async function getStudentProfile(studentRef, options = {}) {
   const safeStudentRef = normalizeStudentIdentifier(studentRef);
   if (!safeStudentRef) return null;
+
+  // Al abrir una ficha desde búsqueda, el ID del documento ya está disponible.
+  // Resolverlo puntualmente evita bloquear el dispositivo leyendo el directorio.
+  const directStudent = await getStudentDocFromFirestore(safeStudentRef);
+  if (directStudent) return directStudent;
+
   if (!logicalStudentsCache.length || options.refresh === true) {
     await listStudentsFromFirestore();
   }
@@ -945,6 +1213,10 @@ export async function getStudentProfile(studentRef, options = {}) {
 export async function getStudentByEmail(email) {
   const safeEmail = normalizeScalar(email).toLowerCase();
   if (!safeEmail) return null;
+
+  const directStudent = await getStudentByEmailFromFirestore(safeEmail);
+  if (directStudent) return directStudent;
+
   if (!logicalStudentsCache.length) {
     await listStudentsFromFirestore();
   }

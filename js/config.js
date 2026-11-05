@@ -6,7 +6,7 @@ const LOCAL_HOSTNAMES = new Set([
   "::1",
 ]);
 
-const APP_VERSION = "1.1.0";
+const APP_VERSION = "20261104.1-repertorio-visible";
 
 function detectEnvironment() {
   const hostname = window.location.hostname || "";
@@ -261,6 +261,7 @@ export function getDefaultEditorState() {
     content: "",
     tags: [],
     fechaClase: "",
+    horaClase: "",
   };
 }
 

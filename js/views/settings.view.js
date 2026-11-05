@@ -1,4 +1,4 @@
-import { CONFIG } from "../config.js";
+import { CONFIG } from "../config.js?v=20261009.1";
 import { resolveUserAccess } from "../authz.js";
 import {
   getState,
@@ -6,21 +6,21 @@ import {
   setAppError,
   clearAppError,
   setAppLoading,
-} from "../state.js";
+} from "../state.js?v=20261101.1";
 import {
   getCatalogs,
   getEmptyCatalogs,
   saveCatalogs,
-} from "../api/catalogs.api.js";
+} from "../api/catalogs.api.js?v=20261029.1";
 import {
   listStudentAccessUsers,
-} from "../api/users.api.js";
-import { getStudents } from "../api/students.api.js";
+} from "../api/users.api.js?v=20261029.1";
+import { getStudents } from "../api/students.api.js?v=20261010.1";
 import {
   createBitacora,
   getBitacorasByStudent,
   updateBitacora,
-} from "../api/bitacoras.api.js";
+} from "../api/bitacoras.api.js?v=20261026.1";
 import {
   escapeHtml,
   isPlainObject,
@@ -44,6 +44,7 @@ let unsubscribeView = null;
 let currentSubscribe = null;
 let currentNavigateTo = null;
 let currentCatalogs = getEmptyCatalogs();
+let catalogsVerified = false;
 let currentMessage = null;
 let currentStudentAccessUsers = [];
 let currentStudentAccessSearchQuery = "";
@@ -95,10 +96,11 @@ export function destroy() {
 async function refreshCatalogs() {
   try {
     currentCatalogs = await getCatalogs();
+    catalogsVerified = true;
 
     currentMessage = null;
   } catch (error) {
-    currentCatalogs = getEmptyCatalogs();
+    catalogsVerified = false;
     currentMessage = {
       type: "warning",
       text:
@@ -365,55 +367,10 @@ function buildMarkup(state) {
         </article>
 
         <article class="card settings-panel">
-          <header class="panel-header">
-            <div class="panel-header__content">
-              <p class="panel-header__eyebrow">Docentes</p>
-              <h2 class="panel-header__title">Lista de docentes</h2>
-            </div>
-          </header>
-
-          <form id="settings-teacher-form" class="settings-form-grid">
-            <label class="field">
-              <span class="field__label">Nombre</span>
-              <input class="field__input" name="nombre" type="text" placeholder="Nombre completo del docente" required />
-            </label>
-            <label class="field">
-              <span class="field__label">Alias</span>
-              <input class="field__input" name="alias" type="text" placeholder="Ej: Profe Alek" />
-            </label>
-            <label class="field">
-              <span class="field__label">Email</span>
-              <input class="field__input" name="email" type="email" placeholder="correo@másicala.com" />
-            </label>
-            <label class="field">
-              <span class="field__label">Orden</span>
-              <input class="field__input" name="orden" type="number" min="1" step="1" placeholder="1" />
-            </label>
-            <div class="settings-form-actions">
-              <button type="submit" class="btn btn--secondary">Agregar docente</button>
-            </div>
-          </form>
-
-          <div class="settings-import-row">
-            <label class="field settings-import-field">
-              <span class="field__label">Importar docentes (.csv o .tsv)</span>
-              <input type="file" class="field__input" id="settings-import-teachers" accept=".csv,.tsv,text/csv,text/tab-separated-values" />
-            </label>
-            <p class="field__hint">Si el archivo tiene encabezados, usa las columnas nombre, alias, email, activo y orden. Si no, se toma la primera columna como nombre.</p>
-          </div>
-
-          ${buildCollapsibleList({
-            listKey: "teachers-list",
-            title: "Lista actual",
-            count: teacherCount,
-            singular: "docente",
-            plural: "docentes",
-            content: `
-              <div class="settings-list" id="settings-teachers-list">
-                ${renderTeachersList(currentCatalogs.docentes)}
-              </div>
-            `,
-          })}
+          <header class="panel-header"><div class="panel-header__content"><p class="panel-header__eyebrow">Docentes</p><h2 class="panel-header__title">Acceso desde Docentes HUB</h2></div></header>
+          <p>Los docentes se habilitan, actualizan e inhabilitan en Docentes HUB. Bitácoras toma automáticamente ese directorio; no necesitas agregarlos de nuevo aquí.</p>
+          <p>Los registros anteriores conservan sus docentes. Las bajas y los vencimientos de acceso se verifican al ingresar y se sincronizan automáticamente.</p>
+          <a class="btn btn--secondary" href="https://musicala-docentes-hub.web.app" target="_blank" rel="noopener noreferrer">Abrir Docentes HUB</a>
         </article>
 
         <article class="card settings-panel settings-panel--wide">
@@ -762,12 +719,12 @@ function renderTeachersList(teachers = []) {
 
   return teachers
     .map(
-      (teacher, index) => `
+      (teacher) => `
         <article class="settings-item-card">
           <div class="settings-item-card__content">
             <h3>${escapeHtml(teacher.alias || teacher.nombre)}</h3>
             <p>${escapeHtml(teacher.nombre)}</p>
-            <small>${escapeHtml(teacher.email || "Sin email")} · Orden ${escapeHtml(String(teacher.orden || index + 1))}</small>
+            <small>${escapeHtml(teacher.email || "Sin email")}</small>
           </div>
           <button type="button" class="btn btn--ghost btn--sm" data-remove-teacher="${escapeHtml(teacher.id || teacher.nombre)}">
             Quitar
@@ -933,8 +890,6 @@ function bindEvents(state) {
   const refreshStudentAccessBtn = viewRoot.querySelector(
     "#settings-refresh-students-access-btn"
   );
-  const teacherForm = viewRoot.querySelector("#settings-teacher-form");
-  const teacherImport = viewRoot.querySelector("#settings-import-teachers");
   const bitacoraImportInput = viewRoot.querySelector("#settings-import-bitacoras");
   const bitacoraImportBtn = viewRoot.querySelector("#settings-import-bitacoras-btn");
   const studentAccessSearch = viewRoot.querySelector("#settings-student-access-search");
@@ -1022,6 +977,12 @@ function bindEvents(state) {
         return;
       }
 
+      if (!catalogsVerified) {
+        currentMessage = {type:"warning",text:"No se han podido verificar los catálogos y el directorio. Pulsa Recargar antes de guardar para conservar la configuración existente."};
+        renderView(getState());
+        return;
+      }
+
       // Feedback inmediato: el guardado puede tardar varios segundos con
       // catalogos grandes y antes no se veia que algo estuviera pasando.
       saveBtn.disabled = true;
@@ -1032,10 +993,8 @@ function bindEvents(state) {
         async () => {
           clearAppError();
           currentCatalogs = await saveCatalogs(compactCatalogsForSave(currentCatalogs));
-          currentMessage = {
-            type: "success",
-            text: "Los catálogos se guardaron correctamente en Firestore.",
-          };
+
+          currentMessage = {type:"success",text:"Catálogos guardados. Los docentes y sus accesos se administran en Docentes HUB."};
           renderView(getState());
         },
         {
@@ -1066,53 +1025,6 @@ function bindEvents(state) {
     });
   }
 
-  if (teacherForm) {
-    teacherForm.addEventListener("submit", (event) => {
-      event.preventDefault();
-      const form = new FormData(teacherForm);
-      const nombre = toStringSafe(form.get("nombre"));
-      if (!nombre) return;
-
-      const teacher = {
-        id: buildCatalogId(nombre),
-        nombre,
-        alias: toStringSafe(form.get("alias")),
-        email: toStringSafe(form.get("email")),
-        activo: true,
-        orden: Number(form.get("orden")) || currentCatalogs.docentes.length + 1,
-      };
-
-      currentCatalogs = {
-        ...currentCatalogs,
-        docentes: normalizeTeachersList([...(currentCatalogs.docentes || []), teacher]),
-      };
-      expandedSettingsPanels.add("teachers-list");
-      currentMessage = {
-        type: "info",
-        text: "Docente agregado localmente. Guarda en Firebase para dejarlo persistente.",
-      };
-      renderView(getState());
-    });
-  }
-
-  if (teacherImport) {
-    teacherImport.addEventListener("change", async (event) => {
-      const file = event.target.files?.[0];
-      if (!file) return;
-
-      const imported = await parseTeacherFile(file);
-      currentCatalogs = {
-        ...currentCatalogs,
-        docentes: normalizeTeachersList([...(currentCatalogs.docentes || []), ...imported]),
-      };
-      expandedSettingsPanels.add("teachers-list");
-      currentMessage = {
-        type: "success",
-        text: `Se importaron ${imported.length} docentes al catálogo local.`,
-      };
-      renderView(getState());
-    });
-  }
 
   if (bitacoraImportInput) {
     bitacoraImportInput.addEventListener("change", async (event) => {
@@ -1188,21 +1100,6 @@ function bindEvents(state) {
     });
   }
 
-  viewRoot.querySelectorAll("[data-remove-teacher]").forEach((button) => {
-    button.addEventListener("click", () => {
-      const key = button.getAttribute("data-remove-teacher");
-      currentCatalogs = {
-        ...currentCatalogs,
-        docentes: normalizeTeachersList(
-          (currentCatalogs.docentes || []).filter(
-            (teacher) => (teacher.id || teacher.nombre) !== key
-          )
-        ),
-      };
-      expandedSettingsPanels.add("teachers-list");
-      renderView(getState());
-    });
-  });
 
   viewRoot.querySelectorAll("[data-catalog-form]").forEach((formEl) => {
     formEl.addEventListener("submit", (event) => {
@@ -1608,7 +1505,7 @@ function normalizeTeachersList(items = []) {
   const seen = new Set();
 
   return items
-    .map((item, index) => {
+    .map((item) => {
       if (!isPlainObject(item)) return null;
 
       const nombre = toStringSafe(item.nombre);
@@ -1620,7 +1517,6 @@ function normalizeTeachersList(items = []) {
         alias: toStringSafe(item.alias),
         email: toStringSafe(item.email),
         activo: item.activo !== false,
-        orden: Number(item.orden) || index + 1,
       };
 
       const key = `${teacher.nombre.toLowerCase()}__${teacher.alias.toLowerCase()}__${teacher.email.toLowerCase()}`;
@@ -1629,11 +1525,7 @@ function normalizeTeachersList(items = []) {
       return teacher;
     })
     .filter(Boolean)
-    .sort((a, b) => {
-      const orderDiff = (a.orden || 999999) - (b.orden || 999999);
-      if (orderDiff !== 0) return orderDiff;
-      return a.nombre.localeCompare(b.nombre, "es", { sensitivity: "base" });
-    });
+    .sort((a, b) => a.nombre.localeCompare(b.nombre, "es", { sensitivity: "base" }));
 }
 
 function buildCatalogId(value) {
@@ -1732,7 +1624,6 @@ async function parseTeacherFile(file) {
           alias: getValue("alias"),
           email: getValue("email"),
           activo: !["0", "false", "no", "inactivo"].includes(buildCatalogId(getValue("activo"))),
-          orden: Number(getValue("orden")) || index + 1,
         };
       }
 
@@ -1742,7 +1633,6 @@ async function parseTeacherFile(file) {
         alias: toStringSafe(row[1]),
         email: toStringSafe(row[2]),
         activo: true,
-        orden: Number(row[3]) || index + 1,
       };
     })
   );

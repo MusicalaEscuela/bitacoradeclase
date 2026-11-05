@@ -2,22 +2,38 @@ import {
   getRouteTemplatesCollectionName,
   getStudentRouteProgressCollectionName,
   getStudentRoutesCollectionName,
-} from "../config.js";
+} from "../config.js?v=20261009.1";
 import {
   db,
   doc,
   getCurrentUser,
   getDoc,
+  getDocFromServer,
+  runTransaction,
   normalizeTimestamps,
   serverTimestamp,
   setDoc,
-} from "../firebase.client.js";
+} from "../firebase.client.js?v=20261009.1";
 import {
   isPlainObject,
   toArraySafe,
   toStringSafe,
   uniqueStrings,
 } from "../utils/shared.js";
+import {
+  isCurrentMapPianoProgressRecord,
+  isCurrentMapGuitarProgressRecord,
+  isCurrentMapViolinProgressRecord,
+  isCurrentMapBateriaProgressRecord,
+  MAP_GUITAR_PROGRESS_EPOCH,
+  MAP_GUITAR_ROUTE_TEMPLATE_ID,
+  MAP_VIOLIN_PROGRESS_EPOCH,
+  MAP_VIOLIN_ROUTE_TEMPLATE_ID,
+  MAP_BATERIA_PROGRESS_EPOCH,
+  MAP_BATERIA_ROUTE_TEMPLATE_ID,
+  MAP_PIANO_PROGRESS_EPOCH,
+  MAP_PIANO_ROUTE_TEMPLATE_ID,
+} from "../utils/map-piano-route.js";
 
 const STUDENT_ROUTES_COLLECTION = getStudentRoutesCollectionName();
 const ROUTE_TEMPLATES_COLLECTION = getRouteTemplatesCollectionName();
@@ -26,11 +42,14 @@ const DEFAULT_PROCESS_KEY = "general";
 const PROGRESS_FIELDS = [
   "completedGoalIds",
   "activeGoalIds",
+  "additionalGoalIds",
   "history",
   "milestones",
   "stage",
   "experience",
   "recommendations",
+  "progressEpoch",
+  "curriculumRevision",
 ];
 
 function createApiError(message, extra = {}) {
@@ -141,11 +160,17 @@ function normalizeStudentRouteRecord(data = {}, studentId = "") {
     instrumentKey: toStringSafe(normalized.instrumentKey),
     presetId: toStringSafe(normalized.presetId || "musicala_base_v1"),
     routeName: toStringSafe(normalized.routeName || "Ruta base Musicala"),
+    managedByMap: normalized.managedByMap === true,
+    progressEpoch: toStringSafe(normalized.progressEpoch),
+    curriculumRevision: toStringSafe(
+      normalized.curriculumRevision || normalized.revision
+    ),
     stage: toStringSafe(normalized.stage || normalized.etapa || "Experiencia 1"),
     experience: Number(normalized.experience) || 1,
     focusArea: toStringSafe(normalized.focusArea),
     completedGoalIds: uniqueStrings(normalized.completedGoalIds),
     activeGoalIds: uniqueStrings(normalized.activeGoalIds),
+    additionalGoalIds: uniqueStrings(normalized.additionalGoalIds),
     milestones: toArraySafe(normalized.milestones)
       .map(normalizeMilestone)
       .filter(Boolean),
@@ -202,10 +227,14 @@ function splitRouteProgress(route = {}) {
     processLabel: normalized.processLabel,
     studentName: normalized.studentName,
     routeTemplateId: normalized.routeTemplateId,
+    managedByMap: normalized.managedByMap,
+    progressEpoch: normalized.progressEpoch,
+    curriculumRevision: normalized.curriculumRevision,
     stage: normalized.stage,
     experience: normalized.experience,
     completedGoalIds: normalized.completedGoalIds,
     activeGoalIds: normalized.activeGoalIds,
+    additionalGoalIds: normalized.additionalGoalIds,
     milestones: normalized.milestones,
     recommendations: normalized.recommendations,
     history: normalized.history,
@@ -350,6 +379,64 @@ export async function getStudentRouteRecord(studentId, options = {}) {
   return mergeRouteStructureAndProgress(structure, progress);
 }
 
+function assertMapPianoCanonicalStudentId(studentId) {
+  const safeStudentId = toStringSafe(studentId);
+  if (!safeStudentId) {
+    throw createApiError(
+      "Se requiere un ID canónico explícito para guardar el avance de Piano.",
+      { code: "INVALID_CANONICAL_STUDENT_ID" }
+    );
+  }
+  return safeStudentId;
+}
+
+export async function getMapPianoProgressRecord(canonicalStudentId) {
+  assertAuthenticated();
+  const safeStudentId = assertMapPianoCanonicalStudentId(canonicalStudentId);
+  const snapshot = await getDoc(
+    doc(
+      db,
+      STUDENT_ROUTE_PROGRESS_COLLECTION,
+      buildStudentRouteProgressDocId(
+        safeStudentId,
+        MAP_PIANO_ROUTE_TEMPLATE_ID
+      )
+    )
+  );
+  if (!snapshot.exists()) return null;
+
+  const rawProgress = snapshot.data();
+  if (!isCurrentMapPianoProgressRecord(rawProgress, safeStudentId)) {
+    return null;
+  }
+  const progress = splitRouteProgress(
+    normalizeStudentRouteRecord(rawProgress, safeStudentId)
+  );
+  return progress;
+}
+
+export async function getMapGuitarProgressRecord(canonicalStudentId) {
+  assertAuthenticated();
+  const safeStudentId = assertMapPianoCanonicalStudentId(canonicalStudentId);
+  const snapshot = await getDoc(doc(db, STUDENT_ROUTE_PROGRESS_COLLECTION, buildStudentRouteProgressDocId(safeStudentId, MAP_GUITAR_ROUTE_TEMPLATE_ID)));
+  if (!snapshot.exists() || !isCurrentMapGuitarProgressRecord(snapshot.data(), safeStudentId)) return null;
+  return splitRouteProgress(normalizeStudentRouteRecord(snapshot.data(), safeStudentId));
+}
+
+export async function getMapViolinProgressRecord(canonicalStudentId) {
+  assertAuthenticated();
+  const safeStudentId = assertMapPianoCanonicalStudentId(canonicalStudentId);
+  const snapshot = await getDoc(doc(db, STUDENT_ROUTE_PROGRESS_COLLECTION, buildStudentRouteProgressDocId(safeStudentId, MAP_VIOLIN_ROUTE_TEMPLATE_ID)));
+  if (!snapshot.exists() || !isCurrentMapViolinProgressRecord(snapshot.data(), safeStudentId)) return null;
+  return splitRouteProgress(normalizeStudentRouteRecord(snapshot.data(), safeStudentId));
+}
+export async function getMapBateriaProgressRecord(canonicalStudentId) {
+  assertAuthenticated(); const safeStudentId = assertMapPianoCanonicalStudentId(canonicalStudentId);
+  const snapshot = await getDoc(doc(db, STUDENT_ROUTE_PROGRESS_COLLECTION, buildStudentRouteProgressDocId(safeStudentId, MAP_BATERIA_ROUTE_TEMPLATE_ID)));
+  if (!snapshot.exists() || !isCurrentMapBateriaProgressRecord(snapshot.data(), safeStudentId)) return null;
+  return splitRouteProgress(normalizeStudentRouteRecord(snapshot.data(), safeStudentId));
+}
+
 async function saveRouteDocument(collectionName, studentId, route = {}, options = {}, picker) {
   const safeStudentId = toStringSafe(studentId);
   const payload = buildPersistedRoutePayload(safeStudentId, route, options);
@@ -408,8 +495,223 @@ export async function saveStudentRouteProgressRecord(studentId, route = {}, opti
   );
 }
 
+export async function addMapRouteObjective(canonicalStudentId, route, goalId, options = {}) {
+  const studentId = assertMapPianoCanonicalStudentId(canonicalStudentId);
+  const template = toStringSafe(route.routeTemplateId);
+  const supported = [MAP_PIANO_ROUTE_TEMPLATE_ID, MAP_GUITAR_ROUTE_TEMPLATE_ID, MAP_VIOLIN_ROUTE_TEMPLATE_ID, MAP_BATERIA_ROUTE_TEMPLATE_ID];
+  const goals = (route.experiences || []).flatMap(experience => experience.skills || []);
+  if (!supported.includes(template) || !goals.some(goal => goal.id === goalId) || route.progressIdentityReady !== true) {
+    throw createApiError("No se pudo validar el objetivo y la identidad del estudiante.");
+  }
+  const payload = splitRouteProgress(buildPersistedRoutePayload(studentId, route, {
+    ...options, student: { ...(options.student || {}), studentId, studentKey: studentId },
+  }));
+  const ref = doc(db, STUDENT_ROUTE_PROGRESS_COLLECTION, buildStudentRouteProgressDocId(studentId, template));
+  await runTransaction(db, async transaction => {
+    const snapshot = await transaction.get(ref);
+    const existing = snapshot.exists() ? snapshot.data() : payload;
+    if (existing.studentId !== studentId || existing.studentKey !== studentId ||
+        existing.routeTemplateId !== template || existing.progressEpoch !== route.progressEpoch) {
+      throw createApiError("La ruta cambió. Recarga los objetivos antes de agregar otro.");
+    }
+    if ((existing.completedGoalIds || []).includes(goalId)) {
+      throw createApiError("Este objetivo ya se logró. Recarga la ruta para elegir el siguiente.");
+    }
+    const additionalGoalIds = uniqueStrings([...(existing.additionalGoalIds || []), goalId]);
+    transaction.set(ref, {
+      ...(snapshot.exists() ? {} : payload),
+      additionalGoalIds, updatedAt: serverTimestamp(), lastUpdatedBy: payload.lastUpdatedBy,
+    }, { merge: true });
+  });
+  const saved = await getDocFromServer(ref);
+  if (!saved.exists() || !(saved.data().additionalGoalIds || []).includes(goalId)) {
+    throw createApiError("No se pudo confirmar el objetivo adicional guardado. Recarga la ruta.");
+  }
+  return splitRouteProgress(saved.data());
+}
+
+export async function removeMapRouteObjectives(canonicalStudentId, route, goalId = null, options = {}) {
+  const studentId = assertMapPianoCanonicalStudentId(canonicalStudentId);
+  const template = toStringSafe(route.routeTemplateId);
+  const supported = [MAP_PIANO_ROUTE_TEMPLATE_ID, MAP_GUITAR_ROUTE_TEMPLATE_ID, MAP_VIOLIN_ROUTE_TEMPLATE_ID, MAP_BATERIA_ROUTE_TEMPLATE_ID];
+  if (!supported.includes(template) || route.progressIdentityReady !== true ||
+      (goalId !== null && !(route.additionalGoalIds || []).includes(goalId))) {
+    throw createApiError("No se pudo validar el objetivo adicional y la identidad del estudiante.");
+  }
+  const payload = buildPersistedRoutePayload(studentId, route, options);
+  const ref = doc(db, STUDENT_ROUTE_PROGRESS_COLLECTION, buildStudentRouteProgressDocId(studentId, template));
+  await runTransaction(db, async transaction => {
+    const snapshot = await transaction.get(ref);
+    if (!snapshot.exists()) throw createApiError("Recarga la ruta antes de retirar objetivos.");
+    const existing = snapshot.data();
+    if (existing.studentId !== studentId || existing.studentKey !== studentId ||
+        existing.routeTemplateId !== template || existing.progressEpoch !== route.progressEpoch) {
+      throw createApiError("La ruta cambió. Recarga los objetivos antes de retirar adicionales.");
+    }
+    const completed = new Set(existing.completedGoalIds || []);
+    const additionalGoalIds = uniqueStrings(existing.additionalGoalIds || [])
+      .filter(id => completed.has(id) || (goalId !== null && id !== goalId));
+    transaction.set(ref, { additionalGoalIds, updatedAt: serverTimestamp(), lastUpdatedBy: payload.lastUpdatedBy }, { merge: true });
+  });
+  const saved = await getDocFromServer(ref);
+  if (!saved.exists()) throw createApiError("No se pudo confirmar el cambio. Recarga la ruta.");
+  const data = saved.data();
+  const pending = (data.additionalGoalIds || []).filter(id => !(data.completedGoalIds || []).includes(id));
+  if (goalId === null ? pending.length > 0 : pending.includes(goalId)) {
+    throw createApiError("No se pudo confirmar el retiro de los adicionales. Recarga la ruta.");
+  }
+  return splitRouteProgress(data);
+}
+
+async function saveMapProgressPayload(ref, payload) {
+  await runTransaction(db, async transaction => {
+    const snapshot = await transaction.get(ref);
+    const existing = snapshot.exists() ? snapshot.data() : {};
+    const sameRoute = existing.progressEpoch === payload.progressEpoch && existing.routeTemplateId === payload.routeTemplateId;
+    const completed = new Set(payload.completedGoalIds || []);
+    // La selección del servidor manda: una pestaña antigua no debe volver
+    // a agregar objetivos que ya se retiraron desde otra sesión.
+    const additionalGoalIds = uniqueStrings(sameRoute
+      ? existing.additionalGoalIds || []
+      : payload.additionalGoalIds || []).filter(id => !completed.has(id));
+    transaction.set(ref, { ...payload, additionalGoalIds }, { merge: true });
+  });
+}
+
+export async function saveMapPianoProgressRecord(
+  canonicalStudentId,
+  route = {},
+  options = {}
+) {
+  const safeStudentId = assertMapPianoCanonicalStudentId(canonicalStudentId);
+  const strictOptions = {
+    ...options,
+    routeTemplateId: MAP_PIANO_ROUTE_TEMPLATE_ID,
+    instrumentKey: MAP_PIANO_ROUTE_TEMPLATE_ID,
+    areaKey: MAP_PIANO_ROUTE_TEMPLATE_ID,
+    student: {
+      ...(isPlainObject(options?.student) ? options.student : {}),
+      studentId: safeStudentId,
+      studentKey: safeStudentId,
+    },
+  };
+  const payload = buildPersistedRoutePayload(
+    safeStudentId,
+    {
+      ...route,
+      managedByMap: true,
+      routeTemplateId: MAP_PIANO_ROUTE_TEMPLATE_ID,
+      progressEpoch: MAP_PIANO_PROGRESS_EPOCH,
+      curriculumRevision: toStringSafe(
+        route?.curriculumRevision || route?.revision
+      ),
+    },
+    strictOptions
+  );
+  const persistedPayload = {
+    ...splitRouteProgress(payload),
+    studentId: safeStudentId,
+    studentKey: safeStudentId,
+    managedByMap: true,
+    routeTemplateId: MAP_PIANO_ROUTE_TEMPLATE_ID,
+    progressEpoch: MAP_PIANO_PROGRESS_EPOCH,
+    curriculumRevision: toStringSafe(
+      route?.curriculumRevision || route?.revision
+    ),
+  };
+  const ref = doc(
+    db,
+    STUDENT_ROUTE_PROGRESS_COLLECTION,
+    buildStudentRouteProgressDocId(
+      safeStudentId,
+      MAP_PIANO_ROUTE_TEMPLATE_ID
+    )
+  );
+
+  await saveMapProgressPayload(
+    ref,
+    {
+      ...persistedPayload,
+      updatedAt: serverTimestamp(),
+      createdAt: persistedPayload.createdAt || serverTimestamp(),
+    },
+    { merge: true }
+  );
+
+  return (await getMapPianoProgressRecord(safeStudentId)) || persistedPayload;
+}
+
+export async function saveMapGuitarProgressRecord(canonicalStudentId, route = {}, options = {}) {
+  const safeStudentId = assertMapPianoCanonicalStudentId(canonicalStudentId);
+  const strictOptions = {
+    ...options,
+    routeTemplateId: MAP_GUITAR_ROUTE_TEMPLATE_ID,
+    instrumentKey: MAP_GUITAR_ROUTE_TEMPLATE_ID,
+    areaKey: MAP_GUITAR_ROUTE_TEMPLATE_ID,
+    student: { ...(isPlainObject(options?.student) ? options.student : {}), studentId: safeStudentId, studentKey: safeStudentId },
+  };
+  const payload = buildPersistedRoutePayload(safeStudentId, {
+    ...route, managedByMap: true, routeTemplateId: MAP_GUITAR_ROUTE_TEMPLATE_ID,
+    progressEpoch: MAP_GUITAR_PROGRESS_EPOCH,
+    curriculumRevision: toStringSafe(route?.curriculumRevision || route?.revision),
+  }, strictOptions);
+  const persistedPayload = {
+    ...splitRouteProgress(payload), studentId: safeStudentId, studentKey: safeStudentId,
+    managedByMap: true, routeTemplateId: MAP_GUITAR_ROUTE_TEMPLATE_ID,
+    progressEpoch: MAP_GUITAR_PROGRESS_EPOCH,
+    curriculumRevision: toStringSafe(route?.curriculumRevision || route?.revision),
+  };
+  await saveMapProgressPayload(doc(db, STUDENT_ROUTE_PROGRESS_COLLECTION, buildStudentRouteProgressDocId(safeStudentId, MAP_GUITAR_ROUTE_TEMPLATE_ID)), {
+    ...persistedPayload, updatedAt: serverTimestamp(), createdAt: persistedPayload.createdAt || serverTimestamp(),
+  }, { merge: true });
+  return (await getMapGuitarProgressRecord(safeStudentId)) || persistedPayload;
+}
+
+export async function saveMapViolinProgressRecord(canonicalStudentId, route = {}, options = {}) {
+  const safeStudentId = assertMapPianoCanonicalStudentId(canonicalStudentId);
+  const strictOptions = {
+    ...options,
+    routeTemplateId: MAP_VIOLIN_ROUTE_TEMPLATE_ID,
+    instrumentKey: MAP_VIOLIN_ROUTE_TEMPLATE_ID,
+    areaKey: MAP_VIOLIN_ROUTE_TEMPLATE_ID,
+    student: { ...(isPlainObject(options?.student) ? options.student : {}), studentId: safeStudentId, studentKey: safeStudentId },
+  };
+  const payload = buildPersistedRoutePayload(safeStudentId, {
+    ...route, managedByMap: true, routeTemplateId: MAP_VIOLIN_ROUTE_TEMPLATE_ID,
+    progressEpoch: MAP_VIOLIN_PROGRESS_EPOCH,
+    curriculumRevision: toStringSafe(route?.curriculumRevision || route?.revision),
+  }, strictOptions);
+  const persistedPayload = {
+    ...splitRouteProgress(payload), studentId: safeStudentId, studentKey: safeStudentId,
+    managedByMap: true, routeTemplateId: MAP_VIOLIN_ROUTE_TEMPLATE_ID,
+    progressEpoch: MAP_VIOLIN_PROGRESS_EPOCH,
+    curriculumRevision: toStringSafe(route?.curriculumRevision || route?.revision),
+  };
+  await saveMapProgressPayload(doc(db, STUDENT_ROUTE_PROGRESS_COLLECTION, buildStudentRouteProgressDocId(safeStudentId, MAP_VIOLIN_ROUTE_TEMPLATE_ID)), {
+    ...persistedPayload, updatedAt: serverTimestamp(), createdAt: persistedPayload.createdAt || serverTimestamp(),
+  }, { merge: true });
+  return (await getMapViolinProgressRecord(safeStudentId)) || persistedPayload;
+}
+
+export async function saveMapBateriaProgressRecord(canonicalStudentId, route = {}, options = {}) {
+  const safeStudentId = assertMapPianoCanonicalStudentId(canonicalStudentId);
+  const strictOptions = { ...options, routeTemplateId: MAP_BATERIA_ROUTE_TEMPLATE_ID, instrumentKey: MAP_BATERIA_ROUTE_TEMPLATE_ID, areaKey: MAP_BATERIA_ROUTE_TEMPLATE_ID, student: { ...(isPlainObject(options?.student) ? options.student : {}), studentId: safeStudentId, studentKey: safeStudentId } };
+  const payload = buildPersistedRoutePayload(safeStudentId, { ...route, managedByMap: true, routeTemplateId: MAP_BATERIA_ROUTE_TEMPLATE_ID, progressEpoch: MAP_BATERIA_PROGRESS_EPOCH, curriculumRevision: toStringSafe(route?.curriculumRevision || route?.revision) }, strictOptions);
+  const persistedPayload = { ...splitRouteProgress(payload), studentId: safeStudentId, studentKey: safeStudentId, managedByMap: true, routeTemplateId: MAP_BATERIA_ROUTE_TEMPLATE_ID, progressEpoch: MAP_BATERIA_PROGRESS_EPOCH, curriculumRevision: toStringSafe(route?.curriculumRevision || route?.revision) };
+  await saveMapProgressPayload(doc(db, STUDENT_ROUTE_PROGRESS_COLLECTION, buildStudentRouteProgressDocId(safeStudentId, MAP_BATERIA_ROUTE_TEMPLATE_ID)), { ...persistedPayload, updatedAt: serverTimestamp(), createdAt: persistedPayload.createdAt || serverTimestamp() }, { merge: true });
+  return (await getMapBateriaProgressRecord(safeStudentId)) || persistedPayload;
+}
+
 export default {
   getStudentRouteRecord,
+  getMapPianoProgressRecord,
+  getMapGuitarProgressRecord,
+  getMapViolinProgressRecord,
+  getMapBateriaProgressRecord,
   saveStudentRouteRecord,
   saveStudentRouteProgressRecord,
+  saveMapPianoProgressRecord,
+  saveMapGuitarProgressRecord,
+  saveMapViolinProgressRecord,
+  saveMapBateriaProgressRecord,
 };

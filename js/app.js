@@ -1,6 +1,6 @@
 // js/app.js
 
-import { CONFIG } from "./config.js";
+import { CONFIG } from "./config.js?v=20261009.1";
 import {
   canAccessRoute,
   getDefaultViewForUser,
@@ -19,13 +19,13 @@ import {
   clearAppError,
   setAuthUser,
   setAuthReady,
-} from "./state.js";
+} from "./state.js?v=20261101.1";
 import {
   loginWithGoogle,
   logoutUser,
   observeAuth,
-} from "./firebase.client.js";
-import { getUserAccessProfile } from "./api/users.api.js";
+} from "./firebase.client.js?v=20261009.1";
+import { getUserAccessProfile } from "./api/users.api.js?v=20261029.1";
 
 // ============================================================
 // VERSIÓN DE LA APP (cache-busting).
@@ -33,7 +33,7 @@ import { getUserAccessProfile } from "./api/users.api.js";
 // todos los usuarios carguen la última versión sin limpiar la caché.
 // Debe coincidir con el ?v= de las hojas de estilo y del script en index.html.
 // ============================================================
-export const APP_VERSION = "20260725.3";
+export const APP_VERSION = "20261104.1-repertorio-visible";
 
 const appModules = {
   views: new Map(),
@@ -844,6 +844,7 @@ function setStatusBadge(status, message, options = {}) {
   dom.status.classList.toggle("is-loading", status === "loading");
   dom.status.classList.toggle("is-saving", status === "saving");
   dom.status.classList.toggle("is-error", status === "error");
+  dom.status.closest(".topbar__status")?.classList.toggle("has-error", status === "error");
   dom.status.classList.toggle("is-ready", status === "ready");
   dom.status.classList.toggle("is-actionable", interactive);
   dom.status.setAttribute("role", interactive ? "button" : "status");
@@ -871,7 +872,8 @@ function updateAuthButton(state) {
 
   if (isAuthenticated) {
     dom.authButton.dataset.action = "logout-user";
-    dom.authButton.textContent = `Salir (${userLabel})`;
+    dom.authButton.textContent = "🚪 Salir";
+    dom.authButton.title = `Salir (${userLabel})`;
     return;
   }
 

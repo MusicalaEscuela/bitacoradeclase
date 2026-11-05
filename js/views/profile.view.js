@@ -1,6 +1,8 @@
-﻿// js/views/profile.view.js
+// js/views/profile.view.js
+import { getWeeklyReview } from "../utils/weekly-review.js?v=20261019.3";
+import { readAiImportFiles, validImportDate, resolveImportDate, matchImportStudents, importDocumentId } from "../utils/ai-bitacoras-import.js?v=20261018.3";
 
-import { CONFIG } from "../config.js";
+import { CONFIG } from "../config.js?v=20261009.1";
 import { canViewStudent, resolveUserAccess } from "../authz.js";
 import {
   getState,
@@ -11,7 +13,7 @@ import {
   getStudentRoute,
   setAppError,
   clearAppError,
-  addBitacoraForStudent,
+  addBitacoraForStudents,
   setBitacorasForStudent,
   removeBitacoraForStudent,
   setBitacorasLoading,
@@ -21,34 +23,70 @@ import {
   setStudentProfile,
   setStudentRoute,
   updateStudentProfile,
-} from "../state.js";
+} from "../state.js?v=20261101.1";
 import {
   getBitacoraById,
   getBitacorasByStudentIds,
   createBitacora,
   updateBitacora,
   deleteBitacora,
-} from "../api/bitacoras.api.js?v=20260713.2";
+  synchronizeBitacoraRepertoire,
+} from "../api/bitacoras.api.js?v=20261026.1";
 import {
   getStudentProfile,
   updateStudentTeacher,
   updateStudentRepertoire,
+  removeStudentRepertoireItem,
   listStudentWorkSuggestions,
   resolveStudentWorkSuggestion,
+  updateStudentWorkSuggestion,
   updateStudentProfileFields,
   updateStudentProcesses,
   getStudentPrivateNotes,
   saveStudentPrivateNotes,
-} from "../api/students.api.js?v=20260724.3";
+} from "../api/students.api.js?v=20261021.1";
 import {
   getCatalogs,
   getEmptyCatalogs,
-} from "../api/catalogs.api.js";
+} from "../api/catalogs.api.js?v=20261029.1";
 import {
+  getMapPianoProgressRecord,
+  getMapGuitarProgressRecord,
+  getMapViolinProgressRecord,
+  getMapBateriaProgressRecord,
   getStudentRouteRecord,
+  saveMapPianoProgressRecord,
+  saveMapGuitarProgressRecord,
+  saveMapViolinProgressRecord,
+  saveMapBateriaProgressRecord,
   saveStudentRouteProgressRecord,
+  addMapRouteObjective,
+  removeMapRouteObjectives,
   saveStudentRouteRecord,
-} from "../api/student-routes.api.js";
+} from "../api/student-routes.api.js?v=20261026.3";
+import { getPublishedPianoCurriculum, getPublishedGuitarCurriculum, getPublishedViolinCurriculum, getPublishedBateriaCurriculum } from "../api/map-curriculum.api.js?v=20260918.1";
+import {
+  deriveMapPianoRouteProgress,
+  deriveMapGoalFocus,
+  resolveMapRouteTemplateId,
+  getMapPianoProgressIdentity,
+  isMapPianoProcess,
+  isMapGuitarProcess,
+  isMapViolinProcess,
+  isMapBateriaProcess,
+  isMapPianoRoute,
+  isMapGuitarRoute,
+  isMapViolinRoute,
+  isMapBateriaRoute,
+  MAP_GUITAR_PROGRESS_EPOCH,
+  MAP_GUITAR_ROUTE_TEMPLATE_ID,
+  MAP_VIOLIN_PROGRESS_EPOCH,
+  MAP_VIOLIN_ROUTE_TEMPLATE_ID,
+  MAP_BATERIA_PROGRESS_EPOCH,
+  MAP_BATERIA_ROUTE_TEMPLATE_ID,
+  MAP_PIANO_PROGRESS_EPOCH,
+  MAP_PIANO_ROUTE_TEMPLATE_ID,
+} from "../utils/map-piano-route.js?v=20261026.2";
 import {
   escapeHtml,
   firstNonEmpty,
@@ -81,10 +119,32 @@ import {
 } from "../utils/shared.js";
 import { applyAutomaticCategoriesFromWorks } from "../utils/bitacoras.js";
 import {
+  bitacoraMatchesStudentProcess,
+  isGroupBitacora,
+} from "../utils/bitacora-coverage.js?v=20260911.1";
+import {
   normalizeLinkList,
   parseBitacoraSheetText,
   splitDelimitedRows,
 } from "../utils/bitacoras-import.js";
+import { callFunction } from "../firebase.client.js?v=20261009.1";
+import { downloadAiReportPdf } from "../utils/ai-report-pdf.js?v=20261004.1";
+import { showSuccess, showError } from "../ui/alerts.ui.js";
+import {
+  captureProfileDrafts, restoreProfileDrafts, ProfileSaveFeedback, profileSaveErrorMessage,
+} from "../ui/profile-save.ui.js?v=20261009.1";
+
+const profileSaveFeedback = new ProfileSaveFeedback();
+
+function refreshProfileSaveFeedback() {
+  profileSaveFeedback.render(viewRoot, currentProfileStudentKey);
+}
+
+function assertProfileOnline() {
+  if (typeof navigator !== "undefined" && navigator.onLine === false) {
+    throw Object.assign(new Error("Sin conexión a internet."), { code: "offline" });
+  }
+}
 
 let viewRoot = null;
 let unsubscribeView = null;
@@ -93,12 +153,9 @@ let currentSubscribe = null;
 let currentProfileStudentKey = null;
 let currentProfileProcessKey = "";
 let currentProfileHistorySearchQuery = "";
-let currentProfileHistoryVisibleCount = 10;
-let profileHistorySearchTimer = null;
+let showAllProfileHistoryProcesses = false;
+let profileHistorySearchDebounceTimer = null;
 let historyExpansionState = new Map();
-// Cada bitácora conserva el texto normalizado para búsqueda mientras su objeto
-// exista en el estado. Así no reanalizamos contenido estructurado por letra.
-let profileBitacoraSearchIndex = new WeakMap();
 let cachedCatalogs = getEmptyCatalogs();
 let catalogsLoadAttempted = false;
 // Estado local de observaciones internas privadas (cargadas aparte por seguridad).
@@ -112,11 +169,27 @@ const ROUTE_COMPONENTS = Object.freeze([
   { id: "repertorio", label: "Componente repertorio" },
 ]);
 
+const COMPONENT_DISPLAY_ORDER = Object.freeze([
+  "tecnico", "tecnica", "teorico", "teoria", "repertorio", "obras",
+]);
+
+function componentDisplayRank(value = "") {
+  const normalized = toStringSafe(value).toLowerCase().normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  const rank = COMPONENT_DISPLAY_ORDER.indexOf(normalized);
+  return rank >= 0 ? rank : COMPONENT_DISPLAY_ORDER.length;
+}
+
+function compareComponentsForDisplay(left = {}, right = {}) {
+  const leftRank = componentDisplayRank(left?.id || left?.component || left?.componentLabel || left?.label);
+  const rightRank = componentDisplayRank(right?.id || right?.component || right?.componentLabel || right?.label);
+  if (leftRank !== rightRank) return leftRank - rightRank;
+  return toStringSafe(left?.label || left?.componentLabel || left?.component || left?.id)
+    .localeCompare(toStringSafe(right?.label || right?.componentLabel || right?.component || right?.id));
+}
+
 const ROUTE_EXPERIENCES = Object.freeze([1, 2, 3]);
-// Las tarjetas de historial son visualmente densas. Limitar el lote inicial
-// mantiene el panel y su buscador ágiles, incluso con años de registros.
-const PROFILE_HISTORY_RENDER_LIMIT = 10;
-const PROFILE_HISTORY_SEARCH_DEBOUNCE_MS = 140;
 
 const GUITAR_ROUTE_PRESET = Object.freeze([
   {
@@ -664,12 +737,28 @@ export async function beforeEnter({ payload, navigateTo } = {}) {
     return;
   }
 
+  // Los resultados de búsqueda son deliberadamente resumidos para responder
+  // rápido. Antes de pintar el perfil resolvemos sus expedientes confirmados;
+  // de lo contrario un canónico sincronizado sin procesos se vería como
+  // "Proceso general" y ocultaría su historial por proceso.
+  student = await ensureStudentLoadedForProfile(getStudentIdentity(student));
+  state = getState();
+  if (!student || !canViewStudent(state?.auth?.user, getStudentIdentity(student))) {
+    setAppError("No se pudo cargar el perfil completo del estudiante.");
+    if (typeof navigateTo === "function") {
+      navigateTo(CONFIG.routes.search);
+    }
+    return;
+  }
+
+  if (currentProfileStudentKey !== getStudentIdentity(student)) {
+    showAllProfileHistoryProcesses = false;
+    currentProfileHistorySearchQuery = "";
+  }
   currentProfileStudentKey = getStudentIdentity(student);
   currentProfileProcessKey =
     resolveStudentProcess(student, requestedProcessRef)?.processKey || "";
   await ensureCatalogsLoaded();
-  await ensureStudentBitacorasLoaded(student);
-  await ensureLearningRouteLoaded(student);
 }
 
 async function ensureStudentLoadedForProfile(studentRef) {
@@ -727,6 +816,10 @@ export async function render({
     return;
   }
 
+  if (currentProfileStudentKey !== getStudentIdentity(student)) {
+    showAllProfileHistoryProcesses = false;
+    currentProfileHistorySearchQuery = "";
+  }
   currentProfileStudentKey = getStudentIdentity(student);
   currentProfileProcessKey =
     resolveStudentProcess(student, requestedProcessRef || currentProfileProcessKey)
@@ -743,17 +836,32 @@ export async function render({
     target.addEventListener("click", async (event) => {
       const accept = event.target.closest("[data-work-suggestion-accept]");
       const dismiss = event.target.closest("[data-work-suggestion-dismiss]");
-      if (!accept && !dismiss) return;
-      const id = (accept || dismiss).getAttribute(accept ? "data-work-suggestion-accept" : "data-work-suggestion-dismiss");
+      const save = event.target.closest("[data-work-suggestion-save]");
+      if ((!accept && !dismiss && !save) || !canEditProfileFields()) return;
+      const button = accept || dismiss || save;
+      if (target.dataset.saving === "true") return;
+      target.dataset.saving = "true";
+      button.disabled = true;
+      const id = button.getAttribute(accept ? "data-work-suggestion-accept" : dismiss ? "data-work-suggestion-dismiss" : "data-work-suggestion-save");
       try {
-        if (accept) {
-          await saveProfileRepertoire(student, [...getStudentRepertoireItems(student), { nombre: accept.getAttribute("data-work-suggestion-name"), estado: "quiere", prioridad: "media", notas: "", fechaInicio: "", fechaLogro: "" }]);
+        if (save) {
+          const card = save.closest("[data-work-suggestion-card]");
+          await updateStudentWorkSuggestion(id, { nombre: card.querySelector('[data-suggestion-name]').value, notas: card.querySelector('[data-suggestion-notes]').value });
+          showSuccess("Sugerencia actualizada y verificada en Firebase.");
+        } else if (accept) {
+          const currentStudent = getStudentFromState(getState(), getStudentIdentity(student)) || student;
+          const repertoire = getStudentRepertoireItems(currentStudent);
+          const nombre = accept.getAttribute("data-work-suggestion-name");
+          const alreadyAdded = repertoire.some((item) => normalizeText(item.nombre) === normalizeText(nombre));
+          const added = alreadyAdded || await saveProfileRepertoire(currentStudent, [...repertoire, { nombre, estado: "quiere", prioridad: "media", notas: accept.getAttribute("data-work-suggestion-notes") || "", fechaInicio: "", fechaLogro: "" }]);
+          if (!added) return;
           await resolveStudentWorkSuggestion(id, "aceptada");
         } else {
           await resolveStudentWorkSuggestion(id, "descartada");
         }
         target.innerHTML = await renderStudentWorkSuggestions(student);
       } catch (error) { setAppError(error?.message || "No se pudo revisar la sugerencia."); }
+      finally { delete target.dataset.saving; button.disabled = false; }
     });
   });
   applyProfileFocusLayout(student);
@@ -766,6 +874,14 @@ export async function afterEnter() {
   if (focusTarget) {
     focusTarget.setAttribute("tabindex", "-1");
     focusTarget.focus();
+  }
+  // El historial y la ruta no deben mantener el router en "Abriendo Perfil".
+  const student = getStudentFromState(getState(), currentProfileStudentKey);
+  if (student) {
+    void Promise.allSettled([
+      ensureStudentBitacorasLoaded(student),
+      ensureLearningRouteLoaded(student),
+    ]);
   }
 }
 
@@ -821,6 +937,9 @@ async function ensureCatalogsLoaded() {
 
 function buildProfileMarkup(student, state, config) {
   const bitacoras = getBitacorasFromState(student);
+  const historyBitacoras = getBitacorasFromState(student, {
+    scope: showAllProfileHistoryProcesses ? "all" : "active",
+  });
   const isAuthenticated = Boolean(state?.auth?.isAuthenticated);
   const access = resolveUserAccess(state?.auth?.user);
   const title =
@@ -863,13 +982,13 @@ function buildProfileMarkup(student, state, config) {
             ${escapeHtml(activeProcessLabel)}
           </p>
           <div class="profile-quick-header__actions">
-            <button type="button" class="btn btn--ghost" id="profile-back-btn">
-              Volver a búsqueda
+            <button type="button" class="btn btn--ghost btn--sm" id="profile-back-btn">
+              ← Volver
             </button>
             ${
               access.role === CONFIG.roles.admin
                 ? `<button type="button" class="btn btn--secondary" id="profile-import-text-bitacoras-btn">
-                    Agregar bitácoras en texto
+                  Importar bitácoras con IA
                   </button>`
                 : ""
             }
@@ -882,58 +1001,40 @@ function buildProfileMarkup(student, state, config) {
 
       <section class="profile-workspace">
         <section class="profile-dashboard" aria-label="Resumen de trabajo rápido">
-          <article class="card profile-last-bitacora">
-            <header class="panel-header">
-              <div>
-                <p class="panel-header__eyebrow">Última bitácora</p>
-                <h2 class="panel-header__title" id="profile-history-title">Registro más reciente</h2>
-              </div>
-            </header>
+          <details class="card profile-last-bitacora collapsible-card">
+            <summary class="panel-header collapsible-card__summary">
+              <h2 class="panel-header__title" id="profile-history-title">🎵 Última bitácora</h2>
+            </summary>
             <div id="profile-history-content">
-              ${renderLastBitacoraPreview(student, bitacoras, config, isAuthenticated)}
+              ${renderLastBitacoraPreview(student, historyBitacoras, config, isAuthenticated)}
             </div>
-          </article>
+          </details>
 
-          <article class="card profile-route-preview">
-            <header class="panel-header">
-              <div>
-                <p class="panel-header__eyebrow">Ruta actual</p>
-                <h2 class="panel-header__title">Objetivos actuales</h2>
-                <p class="panel__description">
-                  Proceso activo: <strong>${escapeHtml(activeProcessLabel)}</strong>
-                </p>
-              </div>
-            </header>
+          <details class="card profile-route-preview collapsible-card" open>
+            <summary class="panel-header collapsible-card__summary">
+              <h2 class="panel-header__title">🎯 Objetivos actuales</h2>
+            </summary>
             <div id="profile-route-preview-content">
               ${renderCurrentRoutePreview(student)}
             </div>
-          </article>
+          </details>
 
-          <article class="card profile-repertoire-card">
-            <header class="panel-header">
-              <div>
-                <p class="panel-header__eyebrow">Proyecto final</p>
-                <h2 class="panel-header__title">Repertorio del proceso</h2>
-                <p class="panel__description">
-                  Canciones que el estudiante quiere tocar, está sacando o ya logró.
-                </p>
-              </div>
-            </header>
+          <details class="card profile-repertoire-card collapsible-card">
+            <summary class="panel-header collapsible-card__summary">
+              <h2 class="panel-header__title">🎼 Repertorio del proceso</h2>
+            </summary>
             <div id="profile-repertoire-content">
               ${renderStudentRepertoireCard(student, access)}
             </div>
-          </article>
+          </details>
           <div id="profile-work-suggestions"></div>
 
-          <article class="card profile-quick-actions">
-            <header class="panel-header">
-              <div>
-                <p class="panel-header__eyebrow">Accesos rápidos</p>
-                <h2 class="panel-header__title">Profundizar</h2>
-              </div>
-            </header>
-            ${renderQuickActions(access)}
-          </article>
+          <details class="card profile-quick-actions collapsible-card">
+            <summary class="panel-header collapsible-card__summary">
+              <h2 class="panel-header__title">⚡ Profundizar</h2>
+            </summary>
+            ${renderQuickActions(access, student)}
+          </details>
         </section>
 
         <section class="profile-panels" id="profile-panels" aria-live="polite">
@@ -966,13 +1067,16 @@ function buildProfileMarkup(student, state, config) {
                 <h2 class="panel-header__title">Todas las bitácoras</h2>
               </div>
               <div class="panel-header__actions">
+                <button type="button" class="btn btn--ghost btn--sm" id="profile-history-scope-btn">
+                  ${showAllProfileHistoryProcesses ? "Solo este proceso" : "Ver todos los procesos"}
+                </button>
                 <button type="button" class="btn btn--ghost btn--sm" id="profile-refresh-history-btn">Recargar</button>
                 <button type="button" class="btn btn--ghost btn--sm" data-profile-panel-close>Cerrar</button>
               </div>
             </header>
             ${renderProfileHistorySearchControl(currentProfileHistorySearchQuery)}
             <div id="profile-all-history-content">
-              ${renderAllBitacorasPanel(student, bitacoras, config, isAuthenticated)}
+              ${renderAllBitacorasPanel(student, historyBitacoras, config, isAuthenticated)}
             </div>
           </article>
 
@@ -1004,6 +1108,7 @@ function bindProfileEvents(student) {
   const openEditorBtn = viewRoot.querySelector("#profile-open-editor-btn");
   const importTextBtn = viewRoot.querySelector("#profile-import-text-bitacoras-btn");
   const refreshBtn = viewRoot.querySelector("#profile-refresh-history-btn");
+  const historyScopeBtn = viewRoot.querySelector("#profile-history-scope-btn");
   const historySearchInput = viewRoot.querySelector("#profile-history-search");
   const historyContainer = viewRoot.querySelector("#profile-history-content");
   const allHistoryContainer = viewRoot.querySelector("#profile-all-history-content");
@@ -1062,6 +1167,12 @@ function bindProfileEvents(student) {
   if (processSelect) {
     processSelect.addEventListener("change", async () => {
       currentProfileProcessKey = toStringSafe(processSelect.value);
+      repertoireProcessByStudent.delete(getStudentIdentity(student));
+      if (repertoireContainer) {
+        const current = getStudentFromState(getState(), getStudentIdentity(student)) || student;
+        repertoireContainer.innerHTML = renderStudentRepertoireCard(current, resolveUserAccess(getState()?.auth?.user));
+        refreshProfileSaveFeedback();
+      }
       await Promise.all([reloadHistory(student), reloadLearningRoute(student)]);
       renderReactiveBlocks(getState(), CONFIG, currentProfileStudentKey);
     });
@@ -1095,6 +1206,14 @@ function bindProfileEvents(student) {
   }
 
   if (repertoireContainer) {
+    repertoireContainer.addEventListener("change", (event) => {
+      if (!event.target.matches("[data-repertoire-process]")) return;
+      repertoireProcessByStudent.set(getStudentIdentity(student), event.target.value);
+      const current = getStudentFromState(getState(), getStudentIdentity(student)) || student;
+      repertoireContainer.innerHTML = renderStudentRepertoireCard(current, resolveUserAccess(getState()?.auth?.user));
+      refreshProfileSaveFeedback();
+      repertoireContainer.querySelector("[data-repertoire-process]")?.focus();
+    });
     repertoireContainer.addEventListener("click", async (event) => {
       const addButton = event.target.closest("[data-repertoire-add]");
       if (addButton) {
@@ -1146,22 +1265,24 @@ function bindProfileEvents(student) {
     });
   }
 
+  if (historyScopeBtn) {
+    historyScopeBtn.addEventListener("click", () => {
+      showAllProfileHistoryProcesses = !showAllProfileHistoryProcesses;
+      historyScopeBtn.textContent = showAllProfileHistoryProcesses
+        ? "Solo este proceso"
+        : "Ver todos los procesos";
+      renderReactiveBlocks(getState(), CONFIG, currentProfileStudentKey);
+    });
+  }
+
   if (historySearchInput) {
     historySearchInput.addEventListener("input", () => {
-      const nextQuery = toStringSafe(historySearchInput.value);
-      if (profileHistorySearchTimer) {
-        clearTimeout(profileHistorySearchTimer);
-      }
-
-      // No filtramos dentro del evento input: el navegador puede pintar la
-      // letra inmediatamente y luego procesar el historial cuando el usuario
-      // hace una pausa corta al escribir.
-      profileHistorySearchTimer = setTimeout(() => {
-        currentProfileHistorySearchQuery = nextQuery;
-        currentProfileHistoryVisibleCount = PROFILE_HISTORY_RENDER_LIMIT;
-        renderAllBitacorasOnly(student);
-        profileHistorySearchTimer = null;
-      }, PROFILE_HISTORY_SEARCH_DEBOUNCE_MS);
+      currentProfileHistorySearchQuery = toStringSafe(historySearchInput.value);
+      if (profileHistorySearchDebounceTimer) clearTimeout(profileHistorySearchDebounceTimer);
+      profileHistorySearchDebounceTimer = setTimeout(() => {
+        renderReactiveBlocks(getState(), CONFIG, currentProfileStudentKey);
+        profileHistorySearchDebounceTimer = null;
+      }, 120);
     });
   }
 
@@ -1179,12 +1300,6 @@ function bindProfileEvents(student) {
 
       if (action === "open-full-history") {
         toggleHistoryExpanded(student, actionButton, true);
-        return;
-      }
-
-      if (action === "show-more-history") {
-        currentProfileHistoryVisibleCount += PROFILE_HISTORY_RENDER_LIMIT;
-        renderAllBitacorasOnly(student);
         return;
       }
 
@@ -1206,6 +1321,14 @@ function bindProfileEvents(student) {
         return;
       }
 
+      if (action === "edit-bitacora") {
+        const bitacoraId = toStringSafe(
+          actionButton.getAttribute("data-bitacora-id")
+        );
+        if (bitacoraId) goToEditor(student, { editBitacoraId: bitacoraId });
+        return;
+      }
+
       if (action === "assign-process") {
         const bitacoraId = toStringSafe(
           actionButton.getAttribute("data-bitacora-id")
@@ -1214,10 +1337,12 @@ function bindProfileEvents(student) {
         const processSelect = card?.querySelector(
           "[data-history-process-select]"
         );
+        const timeInput = card?.querySelector("[data-history-time-input]");
         const processKey = toStringSafe(processSelect?.value);
+        const classTime = normalizeHistoryClassTime(timeInput?.value);
 
         if (!bitacoraId) return;
-        await assignProcessToBitacora(student, bitacoraId, processKey);
+        await assignProcessToBitacora(student, bitacoraId, processKey, classTime);
       }
     });
   });
@@ -1226,6 +1351,12 @@ function bindProfileEvents(student) {
     const panelButton = event.target.closest("[data-profile-panel-target]");
     if (panelButton) {
       const target = panelButton.getAttribute("data-profile-panel-target");
+      if (target === "route-editor" && isActiveMapPianoStudent(student)) {
+        setAppError(
+          "La ruta de Piano se administra desde Mapa de Experiencias y no se puede editar en Bitácoras."
+        );
+        return;
+      }
       openProfilePanel(target);
       if (target === "route-editor") {
         routeEditorState.set(getStudentIdentity(student), true);
@@ -1274,6 +1405,18 @@ function bindProfileEvents(student) {
 
   [routeContainer, routePreviewContainer].filter(Boolean).forEach((container) => {
     container.addEventListener("click", async (event) => {
+      const removeObjective = event.target.closest("[data-route-remove-objective], [data-route-reset-objectives]");
+      if (removeObjective) {
+        const goalId = removeObjective.hasAttribute("data-route-reset-objectives") ? null : removeObjective.getAttribute("data-route-remove-objective");
+        await removeAdditionalLearningGoals(student, goalId);
+        return;
+      }
+      const addObjective = event.target.closest("[data-route-add-objective]");
+      if (addObjective) {
+        const component = addObjective.closest("[data-route-focus-controls]")?.querySelector("[data-route-additional-component]")?.value;
+        await addAdditionalLearningGoal(student, component);
+        return;
+      }
       const undoButton = event.target.closest("[data-route-goal-undo]");
       if (!undoButton) return;
 
@@ -1316,6 +1459,8 @@ function renderReactiveBlocks(state, config, preferredStudentRef = null) {
 
   if (!student || !viewRoot) return;
 
+  const profileDrafts = captureProfileDrafts(viewRoot);
+
   const summaryContainer = viewRoot.querySelector("#profile-summary-content");
   const historyContainer = viewRoot.querySelector("#profile-history-content");
   const allHistoryContainer = viewRoot.querySelector("#profile-all-history-content");
@@ -1329,6 +1474,9 @@ function renderReactiveBlocks(state, config, preferredStudentRef = null) {
   const badgesNode = viewRoot.querySelector("#profile-badges");
 
   const bitacoras = getBitacorasFromState(student);
+  const historyBitacoras = getBitacorasFromState(student, {
+    scope: showAllProfileHistoryProcesses ? "all" : "active",
+  });
 
   if (titleNode) {
     titleNode.textContent = getStudentName(student);
@@ -1383,7 +1531,7 @@ function renderReactiveBlocks(state, config, preferredStudentRef = null) {
   if (historyContainer) {
     historyContainer.innerHTML = renderLastBitacoraPreview(
       student,
-      bitacoras,
+      historyBitacoras,
       config,
       Boolean(state?.auth?.isAuthenticated)
     );
@@ -1392,13 +1540,15 @@ function renderReactiveBlocks(state, config, preferredStudentRef = null) {
   if (allHistoryContainer) {
     allHistoryContainer.innerHTML = renderAllBitacorasPanel(
       student,
-      bitacoras,
+      historyBitacoras,
       config,
       Boolean(state?.auth?.isAuthenticated)
     );
   }
 
   applyProfileFocusLayout(student);
+  restoreProfileDrafts(viewRoot, profileDrafts);
+  refreshProfileSaveFeedback();
 }
 
 function renderStudentBadges(student) {
@@ -1737,7 +1887,7 @@ function mergePedagogicalUpdate(student, updated = {}) {
 }
 
 async function persistStudentProcesses(student, nextProcesses, successMessage) {
-  const studentId = getStudentAcademicRecordId(student);
+  const studentId = getStudentIdentity(student) || getStudentAcademicRecordId(student);
   const message = viewRoot?.querySelector("[data-process-message]");
   if (!studentId) {
     setAppError("No hay estudiante seleccionado.");
@@ -1746,15 +1896,16 @@ async function persistStudentProcesses(student, nextProcesses, successMessage) {
 
   try {
     clearAppError();
-    const updatedBy = toStringSafe(getState()?.auth?.user?.email) || "profile_processes";
-    const updated = await updateStudentProcesses(studentId, nextProcesses, { updatedBy });
+    const updated = await updateStudentProcesses(studentId, nextProcesses, {
+      linkedStudentIds: getStudentLinkedIds(student),
+    });
     const refreshedProfile = await getStudentProfile(
       getStudentIdentity(student),
       { refresh: true }
     ).catch(() => null);
     const nextStudent = mergePedagogicalUpdate(student, {
-      ...updated,
       ...(refreshedProfile || {}),
+      ...updated,
     });
     updateStudentProfile(nextStudent);
     setSelectedStudent(nextStudent);
@@ -2102,6 +2253,9 @@ function renderCurrentRoutePreview(student) {
   const access = resolveUserAccess(getState()?.auth?.user);
   const studentId = getStudentIdentity(student);
   const route = buildDefaultRouteState(student, getStudentRoute(studentId));
+  if (isMapManagedRoute(route)) {
+    return renderMapPianoRoutePreview(route, access);
+  }
   const preset = resolveRoutePreset(student, route);
   const components = getRouteComponentsForPreset(preset);
 
@@ -2126,7 +2280,346 @@ function renderCurrentRoutePreview(student) {
   `;
 }
 
-function renderQuickActions(access = {}) {
+let additionalObjectiveSaving = false;
+
+async function addAdditionalLearningGoal(student, componentId) {
+  if (additionalObjectiveSaving) return;
+  const access = resolveUserAccess(getState()?.auth?.user);
+  if (!access.canUpdateRouteProgress) return;
+  const studentId = getStudentIdentity(student);
+  const currentRoute = buildDefaultRouteState(student, getStudentRoute(studentId));
+  if (!isMapManagedRoute(currentRoute) || currentRoute.progressIdentityReady !== true) {
+    setAppError("Recarga la ruta y confirma la identidad antes de agregar objetivos.");
+    return;
+  }
+  const next = getMapPianoProgress(currentRoute).components.find(component => component.id === componentId)?.nextAdditionalGoalId;
+  if (!next) return;
+  const identity = getMapPianoProgressIdentity(student);
+  if (!identity.ok) { setAppError(identity.message); return; }
+  const processKey = currentProfileProcessKey;
+  clearAppError();
+  additionalObjectiveSaving = true;
+  viewRoot?.querySelectorAll("[data-route-add-objective]").forEach(button => {
+    button.disabled = true;
+    button.textContent = "Guardando objetivo…";
+  });
+  try {
+    const saved = await addMapRouteObjective(identity.studentId, currentRoute, next, getRouteSaveOptions(student));
+    if (currentProfileProcessKey !== processKey || currentProfileStudentKey !== studentId) return;
+    const nextRoute = buildDefaultRouteState(student, { ...currentRoute, ...saved });
+    setStudentRoute(studentId, nextRoute);
+    setStudentGoals(studentId, buildStudentGoalsFromRoute(nextRoute, student));
+    showSuccess("Objetivo adicional guardado para este estudiante.");
+  } catch (error) {
+    setAppError(error?.message || "No se pudo guardar el objetivo adicional. Tus logros se conservan.");
+  } finally {
+    additionalObjectiveSaving = false;
+    viewRoot?.querySelectorAll("[data-route-add-objective]").forEach(button => {
+      button.disabled = false;
+      button.textContent = "+ Agregar objetivo";
+    });
+  }
+}
+
+async function removeAdditionalLearningGoals(student, goalId = null) {
+  if (additionalObjectiveSaving) return;
+  const access = resolveUserAccess(getState()?.auth?.user);
+  if (!access.canUpdateRouteProgress) return;
+  const studentId = getStudentIdentity(student);
+  const currentRoute = buildDefaultRouteState(student, getStudentRoute(studentId));
+  if (!isMapManagedRoute(currentRoute) || currentRoute.progressIdentityReady !== true) {
+    setAppError("Recarga la ruta y confirma la identidad antes de retirar objetivos.");
+    return;
+  }
+  const identity = getMapPianoProgressIdentity(student);
+  if (!identity.ok) { setAppError(identity.message); return; }
+  const processKey = currentProfileProcessKey;
+  clearAppError();
+  additionalObjectiveSaving = true;
+  const selector = "[data-route-add-objective], [data-route-remove-objective], [data-route-reset-objectives]";
+  viewRoot?.querySelectorAll(selector).forEach(button => { button.disabled = true; });
+  try {
+    const saved = await removeMapRouteObjectives(identity.studentId, currentRoute, goalId, getRouteSaveOptions(student));
+    if (currentProfileProcessKey !== processKey || currentProfileStudentKey !== studentId) return;
+    const nextRoute = buildDefaultRouteState(student, { ...currentRoute, ...saved });
+    setStudentRoute(studentId, nextRoute);
+    setStudentGoals(studentId, buildStudentGoalsFromRoute(nextRoute, student));
+    showSuccess(goalId === null ? "Volviste a los objetivos base. Tus logros se conservan." : "Objetivo adicional retirado. Tus logros se conservan.");
+  } catch (error) {
+    setAppError(error?.message || "No se pudo retirar el objetivo adicional. Tus logros se conservan.");
+  } finally {
+    additionalObjectiveSaving = false;
+    viewRoot?.querySelectorAll(selector).forEach(button => { button.disabled = false; });
+  }
+}
+
+function getMapPianoCurrentExperience(route = {}) {
+  if (route?.currentExperienceData && typeof route.currentExperienceData === "object") {
+    return route.currentExperienceData;
+  }
+  return (Array.isArray(route?.experiences) ? route.experiences : []).find(
+    (experience) =>
+      toStringSafe(experience?.id) === toStringSafe(route?.currentExperienceId)
+  ) || null;
+}
+
+function getMapPianoProgress(route = {}) {
+  return deriveMapGoalFocus(route, route?.completedGoalIds || []);
+}
+
+function renderMapPianoUnavailable(route = {}, { compact = false } = {}) {
+  if (getState()?.profile?.loading) {
+    return '<div class="route-history-card route-history-card--wide" role="status"><p class="route-history-card__title">Cargando objetivos…</p><p class="route-overview__text">Puedes consultar el perfil mientras se actualiza la ruta.</p></div>';
+  }
+  const routeLabel = toStringSafe(route?.routeName)
+    .replace(/^Ruta de\s+/i, "") || "Mapa de Experiencias";
+  return `
+    <div class="route-history-card route-history-card--wide">
+      <p class="route-history-card__title">Ruta de ${escapeHtml(routeLabel)} no disponible</p>
+      <p class="route-overview__text">
+        ${escapeHtml(
+          route?.mapErrorMessage ||
+            "No fue posible cargar la publicación oficial de Mapa de Experiencias."
+        )}
+      </p>
+      <p class="route-overview__text">
+        No se mostrará una ruta anterior ni se guardará avance mientras la fuente oficial no esté disponible.
+      </p>
+      <button type="button" class="btn btn--ghost btn--sm" data-route-action="refresh-route">
+        Reintentar carga
+      </button>
+      ${
+        compact
+          ? `<button type="button" class="btn btn--ghost btn--sm" data-profile-panel-target="route">Ver detalle</button>`
+          : ""
+      }
+    </div>
+  `;
+}
+
+function renderMapPianoIdentityNotice(route = {}) {
+  if (route?.progressIdentityReady === true) return "";
+  return `
+    <article class="route-history-card route-history-card--wide">
+      <p class="route-history-card__title">Avance protegido</p>
+      <p class="route-overview__text">
+        ${escapeHtml(
+          route?.progressIdentityMessage ||
+            "No se puede guardar progreso hasta confirmar el ID canónico del estudiante."
+        )}
+      </p>
+    </article>
+  `;
+}
+
+function renderMapPianoGoalControl(goal = {}, route = {}, canUpdate = false) {
+  const completedIds = new Set(route?.completedGoalIds || []);
+  const activeIds = new Set(route?.activeGoalIds || []);
+  const completed = completedIds.has(goal.id);
+  const active = activeIds.has(goal.id);
+  const achievement = firstNonEmpty(goal.achievement, goal.description);
+  const descriptionControl = achievement ? `
+    <details class="route-goal-description">
+      <summary><span class="route-goal-description__show">Ver descripción</span><span class="route-goal-description__hide">Ocultar descripción</span></summary>
+      <p class="route-goal-check__text">${escapeHtml(achievement)}</p>
+    </details>` : "";
+
+  if (completed) {
+    return `
+      <span class="route-achievement-chip">
+        <span>✓ ${escapeHtml(goal.title)}</span>
+        ${
+          canUpdate
+            ? `<button
+                type="button"
+                class="route-achievement-chip__undo"
+                data-route-goal-undo="${escapeHtml(goal.id)}"
+                aria-label="Quitar meta lograda: ${escapeHtml(goal.title)}"
+                title="Quitar logro"
+              >×</button>`
+            : ""
+        }
+      </span>
+    `;
+  }
+
+  if (active) {
+    return `
+      <div class="route-goal-check route-goal-check--collapsible">
+      <label class="route-goal-check__selection">
+        <input
+          type="checkbox"
+          data-route-goal-check="${escapeHtml(goal.id)}"
+          ${!canUpdate ? "disabled" : ""}
+        />
+        <span class="route-goal-check__body">
+          <span class="route-goal-check__title">${escapeHtml(goal.title)}</span>
+          <span class="route-goal-check__meta">${escapeHtml(
+            [goal.componentLabel, goal.category, goal.experienceLabel || (goal.experience ? `Experiencia ${goal.experience}` : "")].filter(Boolean).join(" · ") ||
+              "Meta de la experiencia"
+          )}</span>
+        </span>
+      </label>
+      ${descriptionControl}
+      </div>
+    `;
+  }
+
+  return `
+    <div class="route-focus-item">
+      <span class="route-focus-item__component">Meta de una experiencia posterior</span>
+      <strong class="route-focus-item__title">${escapeHtml(goal.title)}</strong>
+      ${descriptionControl}
+    </div>
+  `;
+}
+
+function renderWeeklyReview(route = {}, goals = route.customGoals || []) {
+  const review = getWeeklyReview({
+    studentId: route.weeklyReviewStudentId || route.studentId,
+    routeKey: [route.routeTemplateId || route.presetId, route.processKey || "", route.progressEpoch || ""].join(":"),
+    goals,
+    completedGoalIds: route.completedGoalIds || [],
+  });
+  if (!review) return "";
+  const goal = review.goal;
+  return `<aside class="route-history-card route-history-card--wide" aria-label="Repaso de esta semana">
+    <p class="route-history-card__title">🔄 Repaso de esta semana</p>
+    <p class="route-focus-item__title">${escapeHtml(goal.title)}</p>
+    <p class="route-overview__text">${escapeHtml(firstNonEmpty(goal.achievement, goal.description, "Vuelve a practicar este objetivo que ya lograste."))}</p>
+    <p class="route-log-item__meta">${escapeHtml([goal.componentLabel, goal.category].filter(Boolean).join(" · "))}</p>
+    <p class="route-overview__text">Un objetivo que ya lograste para mantenerlo fresco. El repaso se conserva durante la semana y no cambia tu avance.</p>
+  </aside>`;
+}
+
+function renderMapComponentGoals(route = {}, canUpdate = false) {
+  const progress = getMapPianoProgress(route);
+  const goals = (route.experiences || []).flatMap((experience) => experience.skills || []);
+  return `
+    <p class="route-overview__text">Técnica, teoría y repertorio avanzan por separado. Cada experiencia se completa al lograr todos sus objetivos. La base es un objetivo pendiente por componente; puedes agregar más para este estudiante.</p>
+    ${canUpdate && progress.components.some(component => component.nextAdditionalGoalId) ? `
+      <div class="route-focus-controls" data-route-focus-controls>
+        <label>Componente del objetivo adicional
+          <select data-route-additional-component aria-label="Componente del objetivo adicional">
+            ${progress.components.filter(component => component.nextAdditionalGoalId).map(component => {
+              const next = goals.find(goal => goal.id === component.nextAdditionalGoalId);
+              return `<option value="${escapeHtml(component.id)}">${escapeHtml(component.label)} · ${escapeHtml(next?.title || "Siguiente objetivo")}</option>`;
+            }).join("")}
+          </select>
+        </label>
+        <button type="button" class="btn btn--ghost btn--sm" data-route-add-objective>+ Agregar objetivo</button>
+        <p class="route-overview__text">Se guarda solo para este estudiante y permanece hasta lograrlo. No cambia sus logros.</p>
+      </div>` : ""}
+    ${canUpdate && progress.components.some(component => component.additionalGoalIds?.length) ? '<button type="button" class="btn btn--ghost btn--sm" data-route-reset-objectives>Volver a los 3 objetivos base</button>' : ''}
+    <div class="route-history-grid">
+      ${progress.components.map((component) => {
+        const active = new Set(component.activeGoalIds);
+        return `<article class="route-history-card">
+          <p class="route-history-card__title">${escapeHtml(component.label)} · ${escapeHtml(component.isComplete ? "Completado" : `Experiencia ${component.currentExperienceOrder}`)}</p>
+          <p class="route-overview__text">${component.completed}/${component.total} objetivos logrados</p>
+          <div class="route-section-list">
+            ${goals.filter((goal) => active.has(goal.id)).sort(compareRouteGoals).map((goal) => `${component.additionalGoalIds?.includes(goal.id) ? `<p class="route-overview__kicker">Objetivo adicional</p>${canUpdate ? `<button type="button" class="btn btn--ghost btn--sm" data-route-remove-objective="${escapeHtml(goal.id)}" aria-label="Quitar objetivo adicional: ${escapeHtml(goal.title)}">Quitar</button>` : ''}` : ''}${renderMapPianoGoalControl(goal, { ...route, activeGoalIds: progress.activeGoalIds }, canUpdate)}`).join("")}
+          </div>
+        </article>`;
+      }).join("")}
+    </div>`;
+}
+
+function renderMapPianoRoutePreview(route = {}, access = {}) {
+  if (route?.mapUnavailable === true) {
+    return renderMapPianoUnavailable(route, { compact: true });
+  }
+
+  const progress = getMapPianoProgress(route);
+  const currentExperience = getMapPianoCurrentExperience(route);
+  const canUpdate = Boolean(
+    access?.canUpdateRouteProgress && route?.progressIdentityReady === true
+  );
+
+  return `
+    <div class="profile-route-summary">
+      ${renderMapPianoIdentityNotice(route)}
+      ${renderWeeklyReview(route)}
+      <section class="route-current">
+        <header class="route-current__header">
+          <div>
+            <p class="route-overview__kicker">${escapeHtml(route.routeName || "Ruta de Piano")}</p>
+            <h3 class="route-current__title">${escapeHtml(
+              progress.isComplete
+                ? "Ruta completada"
+                : firstNonEmpty(
+                    currentExperience?.label,
+                    currentExperience?.name,
+                    route.stage,
+                    "Experiencia actual"
+                  )
+            )}</h3>
+            ${
+              currentExperience?.name &&
+              currentExperience.name !== currentExperience.label
+                ? `<p class="route-overview__text">${escapeHtml(currentExperience.name)}</p>`
+                : ""
+            }
+          </div>
+          <span class="route-current__stage">${escapeHtml(
+            `${progress.completedExperienceCount}/${progress.totalExperiences} experiencias · ${progress.completedGoals}/${progress.totalGoals} metas`
+          )}</span>
+        </header>
+
+        ${
+          currentExperience
+            ? `
+              <div class="route-history-grid">
+                <article class="route-history-card">
+                  <p class="route-history-card__title">Objetivo</p>
+                  <p class="route-overview__text">${escapeHtml(
+                    firstNonEmpty(
+                      currentExperience.objective,
+                      currentExperience.description,
+                      "Sin objetivo publicado."
+                    )
+                  )}</p>
+                </article>
+                <article class="route-history-card">
+                  <p class="route-history-card__title">Evidencia esperada</p>
+                  <p class="route-overview__text">${escapeHtml(
+                    currentExperience.evidence || "Sin evidencia publicada."
+                  )}</p>
+                </article>
+                ${
+                  currentExperience?.personalRepertoire?.title ||
+                  currentExperience?.personalRepertoire?.focus ||
+                  currentExperience?.personalRepertoire?.evidence
+                    ? `<article class="route-history-card">
+                        <p class="route-history-card__title">Repertorio personal</p>
+                        ${currentExperience.personalRepertoire.title ? `<p class="route-focus-item__title">${escapeHtml(currentExperience.personalRepertoire.title)}</p>` : ""}
+                        ${currentExperience.personalRepertoire.focus ? `<p class="route-overview__text"><strong>Foco:</strong> ${escapeHtml(currentExperience.personalRepertoire.focus)}</p>` : ""}
+                        ${currentExperience.personalRepertoire.evidence ? `<p class="route-overview__text"><strong>Evidencia:</strong> ${escapeHtml(currentExperience.personalRepertoire.evidence)}</p>` : ""}
+                      </article>`
+                    : ""
+                }
+              </div>
+              ${renderMapComponentGoals(route, canUpdate)}
+            `
+            : `<p class="route-component-card__done">Todas las experiencias y metas de ${escapeHtml(route.routeName || "esta ruta")} están completadas.</p>`
+        }
+      </section>
+      <div class="profile-panel-actions">
+        <button type="button" class="btn btn--ghost btn--sm" data-profile-panel-target="route">
+          Ver las ${escapeHtml(
+            String(Array.isArray(route?.experiences) ? route.experiences.length : 0)
+          )} experiencias
+        </button>
+        <button type="button" class="btn btn--ghost btn--sm" data-route-action="refresh-route">
+          Actualizar desde Mapa
+        </button>
+      </div>
+    </div>
+  `;
+}
+
+function renderQuickActions(access = {}, student = {}) {
+  const mapManagedPiano = isActiveMapPianoStudent(student);
   return `
     <div class="profile-actions-grid">
       <button type="button" class="btn btn--ghost" data-profile-panel-target="student-info">
@@ -2135,7 +2628,7 @@ function renderQuickActions(access = {}) {
       ${
         access.role === CONFIG.roles.admin
           ? `<button type="button" class="btn btn--ghost" data-profile-report>
-              Descargar informe para IA
+              Informe con IA (PDF)
             </button>`
           : ""
       }
@@ -2146,7 +2639,7 @@ function renderQuickActions(access = {}) {
         Ver ruta completa
       </button>
       ${
-        access.canEditRouteStructure
+        access.canEditRouteStructure && !mapManagedPiano
           ? `<button type="button" class="btn btn--primary" data-profile-panel-target="route-editor">
               Editar ruta
             </button>`
@@ -2237,7 +2730,9 @@ const AI_REPORT_TONES = Object.freeze({
   },
 });
 
-function buildStudentAiReport(student, range = {}, tone = "tecnico") {
+// forModel: true omite la instrucción para la IA (en el servidor la pone la
+// Cloud Function) y deja solo los datos del expediente.
+function buildStudentAiReport(student, range = {}, tone = "tecnico", { forModel = false } = {}) {
   const studentId = getStudentIdentity(student);
   const bitacoras = getBitacorasFromState(student);
   // Rango opcional (inclusivo). Vacío = todo el tiempo.
@@ -2281,7 +2776,7 @@ function buildStudentAiReport(student, range = {}, tone = "tecnico") {
   const parts = [
     `# Informe de proceso musical — ${getStudentName(student)}`,
     "",
-    `> **Instrucción para la IA:** Con la información de este documento, redacta un informe pedagógico claro y bien escrito sobre el proceso musical del estudiante${periodDescription}. Resume qué se ha trabajado clase a clase (sin listar cada clase una por una), destaca los avances y logros, el repertorio trabajado, y sugiere posibles siguientes pasos. ${toneConfig.instruction}`,
+    forModel ? "" : `> **Instrucción para la IA:** Con la información de este documento, redacta un informe pedagógico claro y bien escrito sobre el proceso musical del estudiante${periodDescription}. Resume qué se ha trabajado clase a clase (sin listar cada clase una por una), destaca los avances y logros, el repertorio trabajado, y sugiere posibles siguientes pasos. ${toneConfig.instruction}`,
     "",
     buildAiReportSection("Datos generales", [
       `- **Nombre:** ${getStudentName(student)}`,
@@ -2364,6 +2859,48 @@ function downloadStudentAiReport(student, range = {}, tone = "tecnico") {
     console.error("No se pudo generar el informe del estudiante:", error);
     setAppError("No se pudo generar el informe del estudiante.");
   }
+}
+
+function getAiReportFileName(student, range = {}, tone = "tecnico") {
+  const safeName = slugifyForFilename(getStudentName(student), "estudiante");
+  const periodSuffix = range?.slug ? `-${slugifyForFilename(range.slug, "periodo")}` : "";
+  return `informe-${safeName}${periodSuffix}-${tone === "sencillo" ? "sencillo" : "tecnico"}`;
+}
+
+const AI_REPORT_ERRORS = Object.freeze({
+  "functions/resource-exhausted": null, // el mensaje del servidor ya es claro
+  "functions/permission-denied": null,
+  "functions/invalid-argument": null,
+  "functions/unauthenticated": "Tu sesión expiró. Vuelve a iniciar sesión.",
+  "functions/deadline-exceeded": "La IA tardó demasiado. Intenta con un período más corto.",
+});
+
+// La IA (Gemini, vía Cloud Function) redacta el informe y se descarga en PDF.
+async function generateStudentAiReportPdf(student, range = {}, tone = "tecnico") {
+  const dossier = buildStudentAiReport(student, range, tone, { forModel: true });
+  const result = await callFunction("generateStudentReport", {
+    studentId: getStudentIdentity(student),
+    dossier,
+    tone,
+    periodLabel: toStringSafe(range?.label),
+  });
+  await downloadAiReportPdf({
+    markdown: result?.markdown || "",
+    studentName: getStudentName(student),
+    periodLabel: toStringSafe(range?.label),
+    fileName: getAiReportFileName(student, range, tone),
+  });
+}
+
+function getAiReportErrorMessage(error) {
+  const code = toStringSafe(error?.code);
+  if (code in AI_REPORT_ERRORS) {
+    return AI_REPORT_ERRORS[code] || toStringSafe(error?.message) || "No se pudo generar el informe.";
+  }
+  if (code.startsWith("functions/")) {
+    return toStringSafe(error?.message) || "La IA no pudo redactar el informe. Intenta de nuevo.";
+  }
+  return "No se pudo generar el informe. Revisa tu conexión e intenta de nuevo.";
 }
 
 // Devuelve una fecha YYYY-MM-DD desplazada n meses hacia atrás desde hoy.
@@ -2468,16 +3005,48 @@ function openAiReportModal(student) {
     }
   });
 
-  modalRoot.querySelector("[data-ai-report-download]")?.addEventListener("click", () => {
-    const preset = getSelectedPreset();
-    const range = resolveAiReportRange(preset, fromInput?.value, toInput?.value);
-    if (range === null) {
-      if (status) {
-        status.textContent = "Elige al menos una fecha para el período personalizado.";
-        status.dataset.type = "warning";
-      }
-      return;
+  const setStatus = (message = "", type = "") => {
+    if (!status) return;
+    status.textContent = message;
+    status.dataset.type = type;
+  };
+
+  const getSelectedRange = () => {
+    const range = resolveAiReportRange(getSelectedPreset(), fromInput?.value, toInput?.value);
+    if (range === null) setStatus("Elige al menos una fecha para el período personalizado.", "warning");
+    return range;
+  };
+
+  const actionButtons = modalRoot.querySelectorAll(
+    "[data-ai-report-generate], [data-ai-report-download], [data-ai-report-cancel]"
+  );
+  let generating = false;
+
+  modalRoot.querySelector("[data-ai-report-generate]")?.addEventListener("click", async (event) => {
+    if (generating) return;
+    const range = getSelectedRange();
+    if (range === null) return;
+    const button = event.currentTarget;
+    const originalLabel = button.textContent;
+    generating = true;
+    actionButtons.forEach((item) => { item.disabled = true; });
+    button.textContent = "Redactando…";
+    setStatus("La IA está redactando el informe. Puede tardar hasta un minuto.");
+    try {
+      await generateStudentAiReportPdf(student, range, getSelectedTone());
+      close();
+    } catch (error) {
+      console.error("No se pudo generar el informe con IA:", error);
+      setStatus(getAiReportErrorMessage(error), "warning");
+      actionButtons.forEach((item) => { item.disabled = false; });
+      button.textContent = originalLabel;
+      generating = false;
     }
+  });
+
+  modalRoot.querySelector("[data-ai-report-download]")?.addEventListener("click", () => {
+    const range = getSelectedRange();
+    if (range === null) return;
     downloadStudentAiReport(student, range, getSelectedTone());
     close();
   });
@@ -2510,9 +3079,9 @@ function renderAiReportModal() {
     <section class="text-bitacoras-modal ai-report-modal" role="dialog" aria-modal="true" aria-labelledby="ai-report-title">
       <header class="text-bitacoras-modal__header">
         <div>
-          <p class="panel-header__eyebrow">Informe para IA</p>
+          <p class="panel-header__eyebrow">Informe con IA</p>
           <h2 class="panel-header__title" id="ai-report-title">Configura el informe</h2>
-          <p class="section-text">Elige el período y el lenguaje. Se descargará un .md listo para pegar en cualquier IA.</p>
+          <p class="section-text">Elige el período y el lenguaje. La IA redacta el informe a partir de las bitácoras y se descarga en PDF.</p>
         </div>
         <button type="button" class="btn btn--ghost btn--sm" data-ai-report-cancel>Cancelar</button>
       </header>
@@ -2564,7 +3133,8 @@ function renderAiReportModal() {
       <p class="text-bitacoras-modal__status" data-ai-report-status role="status"></p>
 
       <div class="text-bitacoras-modal__actions">
-        <button type="button" class="btn btn--primary" data-ai-report-download>Descargar informe</button>
+        <button type="button" class="btn btn--primary" data-ai-report-generate>Generar informe en PDF</button>
+        <button type="button" class="btn btn--ghost" data-ai-report-download title="Descarga el expediente en .md para pegarlo en otra IA">Descargar expediente (.md)</button>
         <button type="button" class="btn btn--ghost" data-ai-report-cancel>Cancelar</button>
       </div>
     </section>
@@ -2619,6 +3189,7 @@ function normalizeRepertoireItem(item) {
 
   return {
     nombre,
+    processKey: toStringSafe(item?.processKey || item?.process?.processKey),
     estado: normalizeRepertoireStatus(item?.estado || item?.status),
     prioridad: normalizeRepertoirePriority(item?.prioridad || item?.priority),
     notas: isPlainObject(item)
@@ -2651,17 +3222,36 @@ function normalizeRepertoirePriority(value) {
   return "media";
 }
 
+const repertoireProcessByStudent = new Map();
+
 function renderStudentRepertoireCard(student = {}, access = {}) {
   const canEdit = Boolean(access.canEditBitacoras || access.canManageSettings);
-  const items = getStudentRepertoireItems(student);
+  const processes = normalizeStudentProcesses(student);
+  const allItems = getStudentRepertoireItems(student);
+  const processKeys = new Set(processes.map(process => process.processKey));
+  const unassignedCount = allItems.filter(item => !processKeys.has(item.processKey)).length;
+  const preferred = resolveStudentProcess(student, currentProfileProcessKey)?.processKey || processes[0]?.processKey || "";
+  // Las obras antiguas siguen sin proceso: mostrarlas sin asignarlas automáticamente.
+  const initial = allItems.some(item => item.processKey === preferred) ? preferred : unassignedCount ? "" : preferred;
+  const selected = repertoireProcessByStudent.get(getStudentIdentity(student)) ?? initial;
+  const items = allItems.filter(item =>
+    selected ? item.processKey === selected : !processKeys.has(item.processKey)
+  );
   const options = normalizeTags(cachedCatalogs?.componenteObras || []);
 
   return `
-    <div class="profile-repertoire">
+    <div class="profile-repertoire" data-profile-save-scope="repertoire">
       <p class="field__hint">Obras que el estudiante quiere trabajar, está trabajando o ya logró.</p>
+      <label class="field"><span class="field__label">Proceso de las obras</span>
+        <select class="field__input" data-repertoire-process>
+          <option value="" ${selected ? "" : "selected"}>Sin proceso asignado${unassignedCount ? ` (${unassignedCount} ${unassignedCount === 1 ? "obra" : "obras"})` : ""}</option>
+          ${renderHistoryProcessOptions(processes, selected)}
+        </select>
+      </label>
+      ${unassignedCount ? `<p class="field__hint" role="status">${selected ? `Hay ${unassignedCount} ${unassignedCount === 1 ? "obra guardada" : "obras guardadas"} en «Sin proceso asignado». Selecciona esa opción para verlas.` : `${unassignedCount === 1 ? "Esta obra está guardada" : `Estas ${unassignedCount} obras están guardadas`} sin proceso asignado. Puedes revisarlas aquí y asignarles su proceso al editarlas.`}</p>` : ""}
       <div class="profile-repertoire__board" data-repertoire-list>
         ${REPERTOIRE_STATUSES.map((status) =>
-          renderRepertoireColumn(status, items, canEdit)
+          renderRepertoireColumn(status, items, canEdit, processes)
         ).join("")}
       </div>
       ${
@@ -2672,6 +3262,7 @@ function renderStudentRepertoireCard(student = {}, access = {}) {
                 type="text"
                 class="field__input"
                 data-repertoire-input
+                maxlength="300"
                 list="profile-repertoire-options"
                 placeholder="Escribe o elige una canción..."
                 autocomplete="off"
@@ -2689,6 +3280,7 @@ function renderStudentRepertoireCard(student = {}, access = {}) {
           `
           : ""
       }
+      <p class="profile-save-message" data-profile-save-message role="status" aria-live="polite"></p>
     </div>
   `;
 }
@@ -2698,10 +3290,25 @@ async function renderStudentWorkSuggestions(student) {
   if (!studentId) return "";
   const suggestions = await listStudentWorkSuggestions(studentId).catch(() => []);
   const pending = suggestions.filter((item) => item.estado === "pendiente");
-  return `<article class="card profile-repertoire-card"><header class="panel-header"><div><p class="panel-header__eyebrow">Desde Estudiantes HUB</p><h2 class="panel-header__title">Obras sugeridas por el estudiante</h2></div></header><div class="profile-repertoire">${pending.length ? pending.map((item) => `<article class="profile-repertoire-item"><div class="profile-repertoire-item__main"><strong>${escapeHtml(toStringSafe(item.nombre))}</strong><span>${escapeHtml(toStringSafe(item.notas) || "Sin nota adicional")}</span></div><div class="profile-repertoire-item__actions"><button class="profile-repertoire-action" data-work-suggestion-accept="${escapeHtml(item.id)}" data-work-suggestion-name="${escapeHtml(toStringSafe(item.nombre))}">Aceptar en Obras</button><button class="profile-repertoire-chip__remove" data-work-suggestion-dismiss="${escapeHtml(item.id)}">Descartar</button></div></article>`).join("") : `<p class="field__hint">No hay sugerencias pendientes.</p>`}</div></article>`;
+  const canEdit = canEditProfileFields();
+  return `<article class="card profile-repertoire-card"><header class="panel-header"><div><p class="panel-header__eyebrow">Desde Estudiantes HUB</p><h2 class="panel-header__title">Obras sugeridas por el estudiante</h2></div></header><div class="profile-repertoire">${pending.length ? pending.map((item) => `
+    <article class="profile-repertoire-item" data-work-suggestion-card>
+      <div class="profile-repertoire-item__main"><strong>${escapeHtml(toStringSafe(item.nombre))}</strong><span>${escapeHtml(toStringSafe(item.notas) || "Sin nota adicional")}</span></div>
+      ${canEdit ? `<div class="profile-repertoire-item__actions">
+        <details class="profile-repertoire-edit"><summary>Editar sugerencia</summary>
+          <div class="profile-repertoire-item__controls">
+            <label class="field"><span class="field__label">Nombre de la canción</span><input class="field__input" data-suggestion-name maxlength="300" value="${escapeHtml(toStringSafe(item.nombre))}" /></label>
+            <label class="field"><span class="field__label">Notas</span><textarea class="field__input" data-suggestion-notes maxlength="1000">${escapeHtml(toStringSafe(item.notas))}</textarea></label>
+            <button type="button" class="btn btn--ghost btn--sm" data-work-suggestion-save="${escapeHtml(item.id)}">Guardar cambios</button>
+          </div>
+        </details>
+        <button type="button" class="profile-repertoire-action" data-work-suggestion-accept="${escapeHtml(item.id)}" data-work-suggestion-name="${escapeHtml(toStringSafe(item.nombre))}" data-work-suggestion-notes="${escapeHtml(toStringSafe(item.notas))}">Aceptar en Obras</button>
+        <button type="button" class="profile-repertoire-chip__remove" data-work-suggestion-dismiss="${escapeHtml(item.id)}">Descartar</button>
+      </div>` : ""}
+    </article>`).join("") : `<p class="field__hint">No hay sugerencias pendientes.</p>`}</div></article>`;
 }
 
-function renderRepertoireColumn(status, items = [], canEdit = false) {
+function renderRepertoireColumn(status, items = [], canEdit = false, processes = []) {
   const statusItems = items.filter((item) => item.estado === status.id);
   return `
     <section class="profile-repertoire-column" data-repertoire-column-status="${status.id}">
@@ -2712,7 +3319,7 @@ function renderRepertoireColumn(status, items = [], canEdit = false) {
       <div class="profile-repertoire-column__items">
         ${
           statusItems.length
-            ? statusItems.map((item) => renderRepertoireItemCard(item, canEdit)).join("")
+            ? statusItems.map((item) => renderRepertoireItemCard(item, canEdit, processes)).join("")
             : `<p class="field__hint">${escapeHtml(status.empty)}</p>`
         }
       </div>
@@ -2720,8 +3327,9 @@ function renderRepertoireColumn(status, items = [], canEdit = false) {
   `;
 }
 
-function renderRepertoireItemCard(item, canEdit = false) {
+function renderRepertoireItemCard(item, canEdit = false, processes = []) {
   const safeName = escapeHtml(item.nombre);
+  const linkedName = renderRepertoireTextWithLinks(item.nombre);
   const priorityLabel =
     REPERTOIRE_PRIORITIES.find((priority) => priority.id === item.prioridad)?.label || "Media";
   const dateLabel = item.fechaLogro
@@ -2733,9 +3341,9 @@ function renderRepertoireItemCard(item, canEdit = false) {
   return `
     <article class="profile-repertoire-item" data-repertoire-item="${safeName}">
       <div class="profile-repertoire-item__main">
-        <strong>${safeName}</strong>
+        <strong>${linkedName}</strong>
         <span>${renderRepertoireMeta(priorityLabel, dateLabel)}</span>
-        ${item.notas ? `<p>${escapeHtml(item.notas)}</p>` : ""}
+        ${item.notas ? `<p>${renderRepertoireTextWithLinks(item.notas)}</p>` : ""}
       </div>
       ${
         canEdit
@@ -2745,6 +3353,9 @@ function renderRepertoireItemCard(item, canEdit = false) {
               <details class="profile-repertoire-edit">
                 <summary>Editar</summary>
                 <div class="profile-repertoire-item__controls">
+                  <label class="field"><span class="field__label">Nombre de la canción</span><input class="field__input" data-repertoire-name="${safeName}" value="${safeName}" maxlength="300" /></label>
+                  <label class="field"><span class="field__label">Proceso</span><select class="field__input" data-repertoire-item-process><option value="">Sin proceso asignado</option>
+                  ${item.processKey && !processes.some(process => process.processKey === item.processKey) ? `<option value="${escapeHtml(item.processKey)}" selected>Proceso anterior</option>` : ""}${renderHistoryProcessOptions(processes, item.processKey)}</select></label>
                   <select class="field__input" data-repertoire-status="${safeName}" aria-label="Estado de ${safeName}">
                     ${REPERTOIRE_STATUSES.map(
                       (status) => `<option value="${status.id}" ${status.id === item.estado ? "selected" : ""}>${escapeHtml(status.label)}</option>`
@@ -2780,16 +3391,45 @@ function renderRepertoireItemCard(item, canEdit = false) {
                     <button type="button" class="btn btn--ghost btn--sm" data-repertoire-save="${safeName}">
                       Guardar
                     </button>
-                    <button type="button" class="profile-repertoire-chip__remove" data-repertoire-remove="${safeName}" aria-label="Quitar ${safeName}">x</button>
                   </div>
                 </div>
               </details>
+              <button type="button" class="btn btn--ghost btn--sm" data-repertoire-remove="${safeName}" aria-label="Eliminar ${safeName} del repertorio">Eliminar</button>
             </div>
           `
           : ""
       }
     </article>
   `;
+}
+
+function renderRepertoireTextWithLinks(value) {
+  const text = toStringSafe(value);
+  if (!text) return "";
+
+  const urlPattern = /https?:\/\/[^\s<>"']+/gi;
+  let lastIndex = 0;
+  let output = "";
+
+  for (const match of text.matchAll(urlPattern)) {
+    const start = match.index ?? 0;
+    const rawUrl = match[0];
+    // La puntuación al final de una frase no forma parte del enlace.
+    const url = rawUrl.replace(/[.,;:!?]+$/, "");
+    output += escapeHtml(text.slice(lastIndex, start));
+
+    if (!url) {
+      output += escapeHtml(rawUrl);
+      lastIndex = start + rawUrl.length;
+      continue;
+    }
+
+    output += `<a class="profile-repertoire-link" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(url)}</a>`;
+    output += escapeHtml(rawUrl.slice(url.length));
+    lastIndex = start + rawUrl.length;
+  }
+
+  return output + escapeHtml(text.slice(lastIndex));
 }
 
 function renderRepertoireMeta(priorityLabel, dateLabel) {
@@ -2861,27 +3501,40 @@ function formatRepertoireForAiReport(items = []) {
     .join("\n\n");
 }
 
-async function saveProfileRepertoire(student, values = []) {
+async function saveProfileRepertoire(student, values = [], options = {}) {
   const studentId = getStudentAcademicRecordId(student);
-  if (!studentId) return;
+  const feedbackStudentId = getStudentIdentity(student);
+  if (!studentId || !profileSaveFeedback.begin(feedbackStudentId, "repertoire")) return false;
 
+  refreshProfileSaveFeedback();
   clearAppError();
 
   try {
-    const updated = await updateStudentRepertoire(studentId, values);
+    assertProfileOnline();
+    const updated = options.removeName
+      ? await removeStudentRepertoireItem(studentId, options.removeName)
+      : await updateStudentRepertoire(studentId, values);
+    // The original element may have been replaced while Firebase was saving.
+    if (options.clearEntry && currentProfileStudentKey === feedbackStudentId) {
+      const entry = viewRoot?.querySelector("[data-repertoire-input]");
+      if (entry) entry.value = "";
+    }
+    profileSaveFeedback.finish(feedbackStudentId, "repertoire", "success", "Repertorio guardado y verificado en Firebase.");
     const nextStudent = mergePedagogicalUpdate(student, updated);
     updateStudentProfile(nextStudent);
     setSelectedStudent(nextStudent);
     renderReactiveBlocks(getState(), CONFIG, currentProfileStudentKey);
+    showSuccess("Repertorio guardado y verificado en Firebase.");
     return true;
   } catch (error) {
     console.error("No se pudo guardar repertorio:", error);
-    setAppError(
-      `No se guardó la canción. ${
-        error?.message || "Firebase no permitió actualizar el repertorio del estudiante."
-      }`
-    );
+    const message = profileSaveErrorMessage(error);
+    profileSaveFeedback.finish(feedbackStudentId, "repertoire", "error", message);
+    setAppError(message);
+    showError(message, { duration: 7000 });
     return false;
+  } finally {
+    refreshProfileSaveFeedback();
   }
 }
 
@@ -2891,12 +3544,24 @@ async function addProfileRepertoireItem(student) {
   const input = viewRoot?.querySelector("[data-repertoire-input]");
   const statusSelect = viewRoot?.querySelector("[data-repertoire-status-new]");
   const value = toStringSafe(input?.value);
-  if (!value) return;
+  if (!value) {
+    const message = "Escribe o elige una canción antes de agregarla.";
+    profileSaveFeedback.finish(getStudentIdentity(student), "repertoire", "error", message);
+    refreshProfileSaveFeedback();
+    input?.focus();
+    return;
+  }
+  if (getStudentRepertoireItems(currentStudent).some((item) => normalizeText(item.nombre) === normalizeText(value))) {
+    profileSaveFeedback.finish(getStudentIdentity(student), "repertoire", "error", "Esta canción ya está en el repertorio.");
+    refreshProfileSaveFeedback();
+    return;
+  }
 
   const nextValues = [
     ...getStudentRepertoireItems(currentStudent),
     {
       nombre: value,
+      processKey: toStringSafe(viewRoot?.querySelector("[data-repertoire-process]")?.value),
       estado: normalizeRepertoireStatus(statusSelect?.value || "quiere"),
       prioridad: "media",
       notas: "",
@@ -2904,7 +3569,7 @@ async function addProfileRepertoireItem(student) {
       fechaLogro: "",
     },
   ];
-  const added = await saveProfileRepertoire(currentStudent, nextValues);
+  const added = await saveProfileRepertoire(currentStudent, nextValues, { clearEntry: true });
   // No borrar lo escrito hasta que Firebase confirme la operación. Si hay un
   // error de permisos o conexión, el docente puede corregir o reintentar sin
   // volver a digitar el nombre de la canción.
@@ -2920,7 +3585,7 @@ async function removeProfileRepertoireItem(student, value) {
   const nextValues = getStudentRepertoireItems(currentStudent).filter(
     (item) => normalizeText(item.nombre) !== normalizeText(safeValue)
   );
-  await saveProfileRepertoire(currentStudent, nextValues);
+  await saveProfileRepertoire(currentStudent, nextValues, {removeName:safeValue});
 }
 
 async function updateProfileRepertoireItem(student, value, overrides = {}) {
@@ -2932,11 +3597,19 @@ async function updateProfileRepertoireItem(student, value, overrides = {}) {
   const card = [...(viewRoot?.querySelectorAll("[data-repertoire-item]") || [])].find(
     (node) => normalizeText(node.getAttribute("data-repertoire-item")) === normalizeText(safeValue)
   );
+  const nombre = toStringSafe(overrides.nombre ?? card?.querySelector("[data-repertoire-name]")?.value ?? safeValue);
+  const repertoire = getStudentRepertoireItems(currentStudent);
+  if (!nombre || nombre.length > 300 || repertoire.some((item) => normalizeText(item.nombre) !== normalizeText(safeValue) && normalizeText(item.nombre) === normalizeText(nombre))) {
+    setAppError(!nombre ? "Escribe el nombre de la canción." : nombre.length > 300 ? "El nombre admite hasta 300 caracteres." : "Ya existe otra canción con ese nombre en el repertorio.");
+    return;
+  }
   const nextValues = getStudentRepertoireItems(currentStudent).map((item) => {
     if (normalizeText(item.nombre) !== normalizeText(safeValue)) return item;
 
     return {
       ...item,
+      nombre,
+      processKey: overrides.estado ? item.processKey : toStringSafe(card?.querySelector("[data-repertoire-item-process]")?.value ?? item.processKey),
       estado: normalizeRepertoireStatus(
         overrides.estado || card?.querySelector("[data-repertoire-status]")?.value || item.estado
       ),
@@ -2983,22 +3656,12 @@ function renderAllBitacorasPanel(student, bitacoras = [], config, isAuthenticate
     `;
   }
 
-  const visibleItems = filteredItems.slice(0, currentProfileHistoryVisibleCount);
-  const remainingItems = filteredItems.length - visibleItems.length;
-
   return `
     <div class="teaching-history-list">
-      ${visibleItems
+      ${filteredItems
         .map((item) => renderTeachingHistoryCard(item, student, processOptions))
         .join("")}
       <div class="profile-panel-actions">
-        ${
-          remainingItems > 0
-            ? `<button type="button" class="btn btn--ghost btn--sm" data-history-action="show-more-history">
-                Ver ${Math.min(remainingItems, PROFILE_HISTORY_RENDER_LIMIT)} más (${remainingItems} pendientes)
-              </button>`
-            : ""
-        }
         <button type="button" class="btn btn--primary btn--sm" data-history-action="open-editor">
           Nueva bitácora
         </button>
@@ -3024,35 +3687,21 @@ function renderProfileHistorySearchControl(value = "") {
 }
 
 function filterProfileBitacorasBySearch(items = [], query = "") {
+  return items.filter((item) => matchesProfileBitacoraSearch(item, query));
+}
+
+const profileBitacoraSearchTextCache = new WeakMap();
+
+function matchesProfileBitacoraSearch(item = {}, query = "") {
   const needle = normalizeText(query);
-  if (!needle) return items;
+  if (!needle) return true;
 
-  return items.filter((item) =>
-    getIndexedProfileBitacoraSearchText(item).includes(needle)
-  );
-}
-
-function getIndexedProfileBitacoraSearchText(item = {}) {
-  if (!item || typeof item !== "object") return "";
-  const cached = profileBitacoraSearchIndex.get(item);
-  if (cached !== undefined) return cached;
-
-  const indexed = normalizeText(buildProfileBitacoraSearchText(item));
-  profileBitacoraSearchIndex.set(item, indexed);
-  return indexed;
-}
-
-function renderAllBitacorasOnly(student) {
-  const allHistoryContainer = viewRoot?.querySelector("#profile-all-history-content");
-  if (!allHistoryContainer) return;
-
-  const state = getState();
-  allHistoryContainer.innerHTML = renderAllBitacorasPanel(
-    student,
-    getBitacorasFromState(student),
-    CONFIG,
-    Boolean(state?.auth?.isAuthenticated)
-  );
+  let searchable = profileBitacoraSearchTextCache.get(item);
+  if (!searchable) {
+    searchable = normalizeText(buildProfileBitacoraSearchText(item));
+    profileBitacoraSearchTextCache.set(item, searchable);
+  }
+  return searchable.includes(needle);
 }
 
 function buildProfileBitacoraSearchText(item = {}) {
@@ -3105,14 +3754,14 @@ function renderTeachingHistoryCard(item, student, processOptions = []) {
     structuredContent.docente,
     getHistoryTeacherName(item)
   );
+  const currentOverride = getCurrentStudentOverride(item, student);
   const selectedProcessKey = toStringSafe(
-    item?.process?.processKey || item?.processKey
+    currentOverride?.processKey || item?.process?.processKey || item?.processKey
   );
   const selectedProcess = processOptions.find(
     (process) => toStringSafe(process?.processKey) === selectedProcessKey
   );
   const processLabel = getProcessDisplayLabel(selectedProcess || item?.process);
-  const currentOverride = getCurrentStudentOverride(item, student);
   const hasOverrideContent = hasStudentOverrideContent(currentOverride);
   const hasGeneralContent = hasStructuredHistoryContent(structuredContent);
   const title = toStringSafe(item.titulo || "Bitácora sin título");
@@ -3129,6 +3778,14 @@ function renderTeachingHistoryCard(item, student, processOptions = []) {
           <h3 class="teaching-history-card__title">${escapeHtml(title)}</h3>
         </div>
         <div class="teaching-history-card__meta">
+          <button
+            type="button"
+            class="btn btn--ghost btn--sm"
+            data-history-action="edit-bitacora"
+            data-bitacora-id="${escapeHtml(item.id || "")}"
+          >
+            Editar
+          </button>
           <button
             type="button"
             class="btn btn--ghost btn--sm"
@@ -3383,13 +4040,22 @@ async function ensureLearningRouteLoaded(student, options = {}) {
   const access = resolveUserAccess(getState()?.auth?.user);
   const currentRoute = getStudentRoute(studentId);
   const currentGoals = getStudentGoals(studentId);
-  const activeProcess =
-    resolveStudentProcess(student, currentProfileProcessKey) ||
-    normalizeStudentProcesses(student)[0] ||
-    null;
+  const activeProcess = getActiveProcessContext(student);
   const activeProcessKey = toStringSafe(
     currentProfileProcessKey || activeProcess?.processKey
   );
+
+  if (isMapPianoProcess(activeProcess) || isMapGuitarProcess(activeProcess) || isMapViolinProcess(activeProcess) || isMapBateriaProcess(activeProcess)) {
+    await ensureMapPianoLearningRouteLoaded(student, {
+      forceReload,
+      studentId,
+      activeProcess,
+      activeProcessKey,
+      currentRoute,
+      currentGoals,
+    });
+    return;
+  }
 
   if (
     !forceReload &&
@@ -3437,17 +4103,159 @@ async function ensureLearningRouteLoaded(student, options = {}) {
   }
 }
 
+async function ensureMapPianoLearningRouteLoaded(student, context = {}) {
+  const studentId = toStringSafe(context?.studentId || getStudentIdentity(student));
+  if (!studentId) return;
+
+  const forceReload = Boolean(context?.forceReload);
+  const activeProcess = context?.activeProcess || getActiveProcessContext(student);
+  const activeProcessKey = toStringSafe(
+    context?.activeProcessKey || currentProfileProcessKey || activeProcess?.processKey
+  );
+  const currentRoute = context?.currentRoute || getStudentRoute(studentId);
+  const currentGoals = context?.currentGoals || getStudentGoals(studentId);
+  const mapConfig = getMapRouteConfig(student, currentRoute);
+
+  if (
+    !forceReload &&
+    isMapManagedRoute(currentRoute) &&
+    currentRoute?.routeTemplateId === mapConfig.routeTemplateId &&
+    currentRoute?.progressEpoch === mapConfig.progressEpoch &&
+    currentRoute?.mapUnavailable !== true &&
+    Array.isArray(currentRoute?.experiences) &&
+    currentRoute.experiences.length > 0 &&
+    Array.isArray(currentGoals) &&
+    currentGoals.length > 0 &&
+    toStringSafe(currentRoute?.processKey) === activeProcessKey
+  ) {
+    return;
+  }
+
+  setProfileLoading(true);
+  const progressIdentity = getMapPianoProgressIdentity(student);
+
+  try {
+    const [curriculum, persistedProgress] = await Promise.all([
+      mapConfig.getCurriculum({ forceReload }),
+      progressIdentity.ok
+        ? mapConfig.getProgress(progressIdentity.studentId)
+        : Promise.resolve(null),
+    ]);
+    const nextRoute = buildDefaultRouteState(student, {
+      ...curriculum,
+      ...(persistedProgress || {}),
+      managedByMap: true,
+      mapUnavailable: false,
+      routeTemplateId: mapConfig.routeTemplateId,
+      presetId: mapConfig.routeTemplateId,
+      progressEpoch: mapConfig.progressEpoch,
+      curriculumRevision: curriculum.revision,
+      customGoals: curriculum.goals,
+      experiences: curriculum.experiences,
+      completedGoalIds: persistedProgress?.completedGoalIds || [],
+      history: persistedProgress?.history || [],
+      processKey: activeProcessKey,
+      processLabel: firstNonEmpty(
+        activeProcess?.label,
+        activeProcess?.detalle,
+        activeProcess?.arte
+      ),
+      progressIdentityReady: progressIdentity.ok,
+      progressIdentityReason: progressIdentity.reason,
+      progressIdentityMessage: progressIdentity.message,
+    });
+
+    setStudentRoute(studentId, nextRoute);
+    setStudentGoals(studentId, buildStudentGoalsFromRoute(nextRoute, student));
+  } catch (error) {
+    console.error("Error cargando la ruta publicada de Piano:", error);
+    const unavailableRoute = {
+      managedByMap: true,
+      mapUnavailable: true,
+      mapErrorMessage:
+        error?.message ||
+        `La ruta publicada de ${mapConfig.label} no está disponible en este momento.`,
+      routeTemplateId: mapConfig.routeTemplateId,
+      presetId: mapConfig.routeTemplateId,
+      progressEpoch: mapConfig.progressEpoch,
+      routeName: `Ruta de ${mapConfig.label}`,
+      customGoals: [],
+      experiences: [],
+      completedGoalIds: [],
+      activeGoalIds: [],
+      history: [],
+      milestones: [],
+      processKey: activeProcessKey,
+      processLabel: firstNonEmpty(
+        activeProcess?.label,
+        activeProcess?.detalle,
+        activeProcess?.arte
+      ),
+      progressIdentityReady: progressIdentity.ok,
+      progressIdentityReason: progressIdentity.reason,
+      progressIdentityMessage: progressIdentity.message,
+    };
+    setStudentRoute(studentId, unavailableRoute);
+    setStudentGoals(studentId, []);
+    setAppError(unavailableRoute.mapErrorMessage);
+  } finally {
+    setProfileLoading(false);
+  }
+}
+
 function getActiveProcessContext(student) {
-  return (
+  const normalizedProcess =
     resolveStudentProcess(student, currentProfileProcessKey) ||
     normalizeStudentProcesses(student)[0] ||
-    null
-  );
+    null;
+  if (!normalizedProcess) return null;
+
+  const rawProcesses = Array.isArray(student?.processes) ? student.processes : [];
+  const rawProcess =
+    rawProcesses.find(
+      (process) =>
+        toStringSafe(process?.processKey) ===
+        toStringSafe(currentProfileProcessKey || normalizedProcess?.processKey)
+    ) ||
+    rawProcesses.find(
+      (process) =>
+        normalizeText(process?.label) === normalizeText(normalizedProcess?.label)
+    ) ||
+    (rawProcesses.length === 1 ? rawProcesses[0] : null);
+
+  return rawProcess && typeof rawProcess === "object"
+    ? { ...rawProcess, ...normalizedProcess }
+    : normalizedProcess;
+}
+
+function isActiveMapPianoStudent(student) {
+  const process = getActiveProcessContext(student);
+  return isMapPianoProcess(process) || isMapGuitarProcess(process) || isMapViolinProcess(process) || isMapBateriaProcess(process);
+}
+
+function isMapManagedRoute(route = {}) { return isMapPianoRoute(route) || isMapGuitarRoute(route) || isMapViolinRoute(route) || isMapBateriaRoute(route); }
+function isActiveMapGuitarStudent(student) { return isMapGuitarProcess(getActiveProcessContext(student)); }
+function isActiveMapViolinStudent(student) { return isMapViolinProcess(getActiveProcessContext(student)); }
+function isActiveMapBateriaStudent(student) { return isMapBateriaProcess(getActiveProcessContext(student)); }
+function getMapRouteConfig(student, route = {}) {
+  const templateId = resolveMapRouteTemplateId(getActiveProcessContext(student), student?.rip, route);
+  const bateria = templateId === MAP_BATERIA_ROUTE_TEMPLATE_ID;
+  const violin = templateId === MAP_VIOLIN_ROUTE_TEMPLATE_ID;
+  const guitar = templateId === MAP_GUITAR_ROUTE_TEMPLATE_ID;
+  if (bateria) return { label: "Batería", routeTemplateId: MAP_BATERIA_ROUTE_TEMPLATE_ID, progressEpoch: MAP_BATERIA_PROGRESS_EPOCH, getCurriculum: getPublishedBateriaCurriculum, getProgress: getMapBateriaProgressRecord, saveProgress: saveMapBateriaProgressRecord };
+  if (violin) return { label: "Violín", routeTemplateId: MAP_VIOLIN_ROUTE_TEMPLATE_ID, progressEpoch: MAP_VIOLIN_PROGRESS_EPOCH, getCurriculum: getPublishedViolinCurriculum, getProgress: getMapViolinProgressRecord, saveProgress: saveMapViolinProgressRecord };
+  return guitar
+    ? { label: "Guitarra", routeTemplateId: MAP_GUITAR_ROUTE_TEMPLATE_ID, progressEpoch: MAP_GUITAR_PROGRESS_EPOCH, getCurriculum: getPublishedGuitarCurriculum, getProgress: getMapGuitarProgressRecord, saveProgress: saveMapGuitarProgressRecord }
+    : { label: "Piano", routeTemplateId: MAP_PIANO_ROUTE_TEMPLATE_ID, progressEpoch: MAP_PIANO_PROGRESS_EPOCH, getCurriculum: getPublishedPianoCurriculum, getProgress: getMapPianoProgressRecord, saveProgress: saveMapPianoProgressRecord };
 }
 
 function getRouteSaveOptions(student) {
   const activeProcess = getActiveProcessContext(student);
-  const routeTemplateId = normalizeArtKey(student);
+  const mapManagedPiano = isMapPianoProcess(activeProcess) || isMapGuitarProcess(activeProcess) || isMapViolinProcess(activeProcess) || isMapBateriaProcess(activeProcess);
+  const mapConfig = getMapRouteConfig(student);
+  const routeTemplateId = mapManagedPiano
+    ? mapConfig.routeTemplateId
+    : normalizeArtKey(student);
   return {
     student,
     processKey: currentProfileProcessKey || "",
@@ -3455,10 +4263,16 @@ function getRouteSaveOptions(student) {
     routeTemplateId,
     areaKey: routeTemplateId,
     instrumentKey: routeTemplateId,
+    ...(mapManagedPiano ? { progressEpoch: mapConfig.progressEpoch } : {}),
   };
 }
 
 async function persistLearningRouteStructure(student, route) {
+  if (isMapManagedRoute(route) || isActiveMapPianoStudent(student)) {
+    throw new Error(
+      "La estructura de Piano se administra únicamente desde Mapa de Experiencias."
+    );
+  }
   const studentId = getStudentIdentity(student);
   if (!studentId) {
     throw new Error("No se pudo resolver el estudiante para guardar la ruta.");
@@ -3473,6 +4287,35 @@ async function persistLearningRouteStructure(student, route) {
 }
 
 async function persistLearningRouteProgress(student, route) {
+  if (isMapManagedRoute(route) || isActiveMapPianoStudent(student)) {
+    const mapConfig = getMapRouteConfig(student, route);
+    if (!isMapManagedRoute(route) || route?.mapUnavailable === true ||
+        route.routeTemplateId !== mapConfig.routeTemplateId || route.progressEpoch !== mapConfig.progressEpoch) {
+      throw new Error(
+        "La ruta publicada de Piano no está disponible; no se guardará ningún avance."
+      );
+    }
+    const progressIdentity = getMapPianoProgressIdentity(student);
+    if (!progressIdentity.ok) {
+      throw new Error(progressIdentity.message);
+    }
+    const savedProgress = await mapConfig.saveProgress(
+      progressIdentity.studentId,
+      route,
+      getRouteSaveOptions(student)
+    );
+    return buildDefaultRouteState(student, {
+      ...route,
+      ...savedProgress,
+      managedByMap: true,
+      routeTemplateId: mapConfig.routeTemplateId,
+      progressEpoch: mapConfig.progressEpoch,
+      curriculumRevision: route.curriculumRevision || route.revision,
+      customGoals: route.customGoals,
+      experiences: route.experiences,
+    });
+  }
+
   const studentId = getStudentIdentity(student);
   if (!studentId) {
     throw new Error("No se pudo resolver el estudiante para guardar el avance.");
@@ -3487,10 +4330,7 @@ async function persistLearningRouteProgress(student, route) {
 }
 
 function normalizeArtKey(student) {
-  const activeProcess =
-    resolveStudentProcess(student, currentProfileProcessKey) ||
-    normalizeStudentProcesses(student)[0] ||
-    null;
+  const activeProcess = getActiveProcessContext(student);
   const rawValue = firstNonEmpty(
     activeProcess?.detalle,
     activeProcess?.label,
@@ -3576,8 +4416,11 @@ function buildGenericRoutePreset(artKey, artLabel) {
 }
 
 function resolveRoutePreset(student, baseRoute = {}) {
+  const activeProcess = getActiveProcessContext(student);
+  const mapManagedPiano =
+    isMapManagedRoute(baseRoute) || isMapPianoProcess(activeProcess) || isMapGuitarProcess(activeProcess) || isMapViolinProcess(activeProcess) || isMapBateriaProcess(activeProcess);
   const customGoals = normalizeManualRouteGoals(baseRoute?.customGoals);
-  if (customGoals.length) {
+  if (customGoals.length && (!mapManagedPiano || isMapManagedRoute(baseRoute))) {
     return {
       id: toStringSafe(baseRoute?.presetId) || "ruta_manual_v1",
       routeName: toStringSafe(baseRoute?.routeName) || "Ruta manual",
@@ -3585,10 +4428,14 @@ function resolveRoutePreset(student, baseRoute = {}) {
     };
   }
 
-  const activeProcess =
-    resolveStudentProcess(student, currentProfileProcessKey) ||
-    normalizeStudentProcesses(student)[0] ||
-    null;
+  if (mapManagedPiano) {
+    const mapConfig = getMapRouteConfig(student, baseRoute);
+    return {
+      id: mapConfig.routeTemplateId,
+      routeName: toStringSafe(baseRoute?.routeName) || `Ruta de ${mapConfig.label}`,
+      goals: [],
+    };
+  }
   const activeProcessKey = toStringSafe(
     currentProfileProcessKey || activeProcess?.processKey
   );
@@ -3610,9 +4457,6 @@ function resolveRoutePreset(student, baseRoute = {}) {
       activeProcessHint.includes("violoncello"))
   ) {
     forcedPreset = ROUTE_PRESETS.cello;
-  }
-  if (!forcedPreset && activeProcessHint.includes("piano")) {
-    forcedPreset = ROUTE_PRESETS.piano;
   }
   if (forcedPreset) return forcedPreset;
 
@@ -3660,10 +4504,38 @@ function resolveRoutePreset(student, baseRoute = {}) {
 }
 
 function buildDefaultRouteState(student, baseRoute = {}) {
-  const activeProcess =
-    resolveStudentProcess(student, currentProfileProcessKey) ||
-    normalizeStudentProcesses(student)[0] ||
-    null;
+  const activeProcess = getActiveProcessContext(student);
+  const selectedMap = getMapRouteConfig(student, baseRoute);
+  if (isMapManagedRoute(baseRoute) && baseRoute.routeTemplateId === selectedMap.routeTemplateId &&
+      baseRoute.progressEpoch === selectedMap.progressEpoch) {
+    return buildMapPianoRouteState(student, baseRoute, activeProcess);
+  }
+  if (isMapPianoProcess(activeProcess) || isMapGuitarProcess(activeProcess) || isMapViolinProcess(activeProcess) || isMapBateriaProcess(activeProcess)) {
+    const mapConfig = getMapRouteConfig(student, baseRoute);
+    return {
+      ...(baseRoute && typeof baseRoute === "object" ? baseRoute : {}),
+      managedByMap: true,
+      mapUnavailable: true,
+      mapErrorMessage:
+        `La ruta publicada de ${mapConfig.label} todavía no se ha cargado desde Mapa de Experiencias.`,
+      routeTemplateId: mapConfig.routeTemplateId,
+      presetId: mapConfig.routeTemplateId,
+      progressEpoch: mapConfig.progressEpoch,
+      routeName: `Ruta de ${mapConfig.label}`,
+      customGoals: [],
+      experiences: [],
+      completedGoalIds: [],
+      activeGoalIds: [],
+      history: [],
+      milestones: [],
+      processKey: toStringSafe(currentProfileProcessKey || activeProcess?.processKey),
+      processLabel: firstNonEmpty(
+        activeProcess?.label,
+        activeProcess?.detalle,
+        activeProcess?.arte
+      ),
+    };
+  }
   const preset = resolveRoutePreset(student, baseRoute);
   const routeTemplateId =
     toStringSafe(baseRoute?.routeTemplateId) || normalizeArtKey(student);
@@ -3752,7 +4624,96 @@ function buildDefaultRouteState(student, baseRoute = {}) {
     activeGoalIds: nextByComponent.map((goal) => goal.id),
     milestones: progress.milestones,
     recommendations: buildRouteRecommendations(nextByComponent, routeComponents),
+    weeklyReviewStudentId: getStudentIdentity(student),
     updatedAt: getTimestamp(new Date().toISOString()) ? new Date().toISOString() : null,
+  };
+}
+
+function buildMapPianoRouteState(student, baseRoute = {}, activeProcess = null) {
+  const mapConfig = getMapRouteConfig(student, baseRoute);
+  const experiences = Array.isArray(baseRoute?.experiences)
+    ? baseRoute.experiences
+    : [];
+  const customGoals = normalizeManualRouteGoals(
+    Array.isArray(baseRoute?.customGoals)
+      ? baseRoute.customGoals
+      : experiences.flatMap((experience) => experience?.skills || [])
+  );
+  const validGoalIds = new Set(customGoals.map((goal) => goal.id));
+  const completedGoalIds = [
+    ...new Set(
+      (Array.isArray(baseRoute?.completedGoalIds)
+        ? baseRoute.completedGoalIds
+        : []
+      )
+        .map(toStringSafe)
+        .filter((goalId) => goalId && validGoalIds.has(goalId))
+    ),
+  ];
+  const history = (Array.isArray(baseRoute?.history) ? baseRoute.history : [])
+    .map((entry) => ({
+      goalId: toStringSafe(entry?.goalId),
+      title: toStringSafe(entry?.title),
+      component: toStringSafe(entry?.component),
+      experience: Number(entry?.experience) || 1,
+      completedAt: entry?.completedAt || null,
+    }))
+    .filter((entry) => entry.goalId && validGoalIds.has(entry.goalId));
+  const progress = deriveMapGoalFocus(
+    { ...baseRoute, experiences },
+    completedGoalIds
+  );
+  const currentExperience = progress.currentExperience;
+  const activeGoals = customGoals.filter((goal) =>
+    progress.activeGoalIds.includes(goal.id)
+  );
+
+  return {
+    ...(baseRoute && typeof baseRoute === "object" ? baseRoute : {}),
+    managedByMap: true,
+    routeTemplateId: mapConfig.routeTemplateId,
+    areaKey: mapConfig.routeTemplateId,
+    instrumentKey: mapConfig.routeTemplateId,
+    presetId: mapConfig.routeTemplateId,
+    progressEpoch: mapConfig.progressEpoch,
+    curriculumRevision: toStringSafe(
+      baseRoute?.curriculumRevision || baseRoute?.revision
+    ),
+    routeName: toStringSafe(baseRoute?.routeName) || `Ruta de ${mapConfig.label}`,
+    customGoals,
+    experiences,
+    processKey: toStringSafe(
+      baseRoute?.processKey || currentProfileProcessKey || activeProcess?.processKey
+    ),
+    processLabel: firstNonEmpty(
+      baseRoute?.processLabel,
+      activeProcess?.label,
+      activeProcess?.detalle,
+      activeProcess?.arte
+    ),
+    focusArea: mapConfig.label,
+    completedGoalIds,
+    additionalGoalIds: progress.additionalGoalIds,
+    history,
+    currentExperience: progress.currentExperienceOrder,
+    currentExperienceId: progress.currentExperienceId,
+    currentExperienceData: currentExperience,
+    experience: progress.currentExperienceOrder || experiences.length,
+    stage: progress.isComplete
+      ? `Ruta de ${mapConfig.label} completada`
+      : firstNonEmpty(
+          currentExperience?.label,
+          currentExperience?.name,
+          progress.currentExperienceOrder
+            ? `Experiencia ${progress.currentExperienceOrder}`
+            : `Ruta de ${mapConfig.label}`
+        ),
+    activeGoalIds: progress.activeGoalIds,
+    milestones: progress.milestones,
+    recommendations: activeGoals.slice(0, 4).map((goal) => goal.title),
+    weeklyReviewStudentId: getStudentIdentity(student),
+    routeProgress: progress,
+    updatedAt: baseRoute?.updatedAt || null,
   };
 }
 
@@ -3806,6 +4767,17 @@ function normalizeManualRouteGoals(goals = []) {
         order: Number(goal?.order) || index + 1,
         title,
         description: toStringSafe(goal?.description || `Ruta manual · ${componentLabel}`),
+        goalId: toStringSafe(goal?.goalId || goal?.id),
+        skillId: toStringSafe(goal?.skillId),
+        experienceId: toStringSafe(goal?.experienceId),
+        experienceOrder: Number(goal?.experienceOrder || goal?.experience) || 1,
+        experienceLabel: toStringSafe(goal?.experienceLabel),
+        experienceName: toStringSafe(goal?.experienceName),
+        category: toStringSafe(goal?.category),
+        achievement: toStringSafe(goal?.achievement),
+        difficulty: toStringSafe(goal?.difficulty),
+        note: toStringSafe(goal?.note),
+        managedByMap: goal?.managedByMap === true,
       };
     })
     .filter(Boolean);
@@ -4011,12 +4983,14 @@ function getRouteComponentsForPreset(preset = null) {
     });
   });
 
-  return components.length ? components : ROUTE_COMPONENTS;
+  return components.length ? components.sort(compareComponentsForDisplay) : ROUTE_COMPONENTS;
 }
 
 function compareRouteGoals(a = {}, b = {}) {
   const expDiff = Number(a?.experience || 0) - Number(b?.experience || 0);
   if (expDiff !== 0) return expDiff;
+  const componentDiff = compareComponentsForDisplay(a, b);
+  if (componentDiff !== 0) return componentDiff;
   return Number(a?.order || 0) - Number(b?.order || 0);
 }
 
@@ -4041,10 +5015,13 @@ function groupGoalsBySection(goals = []) {
 
 function renderLearningRoute(student) {
   const access = resolveUserAccess(getState()?.auth?.user);
-  const canEditRouteStructure = Boolean(access.canEditRouteStructure);
-  const canUpdateRouteProgress = Boolean(access.canUpdateRouteProgress);
   const studentId = getStudentIdentity(student);
   const route = buildDefaultRouteState(student, getStudentRoute(studentId));
+  if (isMapManagedRoute(route)) {
+    return renderMapPianoLearningRoute(route, access);
+  }
+  const canEditRouteStructure = Boolean(access.canEditRouteStructure);
+  const canUpdateRouteProgress = Boolean(access.canUpdateRouteProgress);
   const preset = resolveRoutePreset(student, route);
   const routeComponents = getRouteComponentsForPreset(preset);
   const progress = buildRouteProgress(route.completedGoalIds, preset);
@@ -4247,6 +5224,220 @@ function renderLearningRoute(student) {
   `;
 }
 
+function renderMapPianoExperienceCard(experience = {}, route = {}, canUpdate = false) {
+  const completedIds = new Set(route?.completedGoalIds || []);
+  const currentExperienceId = toStringSafe(route?.currentExperienceId);
+  const experienceId = toStringSafe(experience?.id);
+  const skills = Array.isArray(experience?.skills) ? experience.skills : [];
+  const completedGoals = skills.filter((goal) => completedIds.has(goal.id));
+  const isCurrent = experienceId === currentExperienceId ||
+    skills.some((goal) => (route.activeGoalIds || []).includes(goal.id));
+  const done = skills.length > 0 && completedGoals.length === skills.length;
+  const repertoire = experience?.personalRepertoire || {};
+  const meta = [
+    experience?.difficulty,
+    experience?.estimatedDuration,
+    experience?.suggestedAge,
+  ]
+    .map(toStringSafe)
+    .filter(Boolean)
+    .join(" · ");
+
+  return `
+    <details class="route-section-card ${done ? "is-done" : isCurrent ? "is-active" : ""}" ${isCurrent ? "open" : ""}>
+      <summary class="route-section-card__summary">
+        <span>${escapeHtml(
+          [experience.label, experience.name]
+            .map(toStringSafe)
+            .filter(Boolean)
+            .filter((value, index, values) => values.indexOf(value) === index)
+            .join(" · ") || `Experiencia ${experience.order || ""}`
+        )}</span>
+        <span>${escapeHtml(`${completedGoals.length}/${skills.length} metas`)}</span>
+      </summary>
+      <div class="route-history-grid">
+        <article class="route-history-card">
+          <p class="route-history-card__title">Objetivo</p>
+          <p class="route-overview__text">${escapeHtml(
+            firstNonEmpty(
+              experience.objective,
+              experience.description,
+              "Sin objetivo publicado."
+            )
+          )}</p>
+          ${meta ? `<p class="route-log-item__meta">${escapeHtml(meta)}</p>` : ""}
+        </article>
+        <article class="route-history-card">
+          <p class="route-history-card__title">Evidencia esperada</p>
+          <p class="route-overview__text">${escapeHtml(
+            experience.evidence || "Sin evidencia publicada."
+          )}</p>
+        </article>
+      </div>
+      ${
+        repertoire.title || repertoire.focus || repertoire.evidence
+          ? `
+            <article class="route-history-card route-history-card--wide">
+              <p class="route-history-card__title">Repertorio personal</p>
+              ${repertoire.title ? `<p class="route-focus-item__title">${escapeHtml(repertoire.title)}</p>` : ""}
+              ${repertoire.focus ? `<p class="route-overview__text"><strong>Foco:</strong> ${escapeHtml(repertoire.focus)}</p>` : ""}
+              ${repertoire.evidence ? `<p class="route-overview__text"><strong>Evidencia:</strong> ${escapeHtml(repertoire.evidence)}</p>` : ""}
+            </article>
+          `
+          : ""
+      }
+      <div class="route-section-list">
+        ${
+          skills.length
+            ? [...skills]
+                .sort(compareRouteGoals)
+                .map((goal) => renderMapPianoGoalControl(goal, route, canUpdate))
+                .join("")
+            : `<p class="route-history-card__empty">Esta experiencia no tiene metas publicadas.</p>`
+        }
+      </div>
+    </details>
+  `;
+}
+
+function renderMapPianoLearningRoute(route = {}, access = {}) {
+  if (route?.mapUnavailable === true) {
+    return `<div class="route-overview">${renderMapPianoUnavailable(route)}</div>`;
+  }
+
+  const progress = getMapPianoProgress(route);
+  const currentExperience = getMapPianoCurrentExperience(route);
+  const canUpdate = Boolean(
+    access?.canUpdateRouteProgress && route?.progressIdentityReady === true
+  );
+  const experiences = Array.isArray(route?.experiences) ? route.experiences : [];
+
+  return `
+    <div class="route-overview">
+      ${renderMapPianoIdentityNotice(route)}
+      ${renderWeeklyReview(route)}
+      <section class="route-overview__hero route-overview__hero--compact">
+        <div>
+          <p class="route-overview__kicker">Ruta oficial · Mapa de Experiencias</p>
+          <h3 class="route-overview__title">${escapeHtml(route.routeName || "Ruta de Piano")}</h3>
+          <p class="route-overview__text">${escapeHtml(
+            route.routeDescription ||
+              "El docente marca cada meta dominada. Técnica, teoría y repertorio avanzan por separado; cada experiencia se completa al lograr todas sus metas."
+          )}</p>
+        </div>
+        <div class="route-overview__stats">
+          <article class="route-stat">
+            <span class="route-stat__label">Experiencias</span>
+            <strong class="route-stat__value">${escapeHtml(
+              `${progress.completedExperienceCount}/${progress.totalExperiences}`
+            )}</strong>
+          </article>
+          <article class="route-stat">
+            <span class="route-stat__label">Metas logradas</span>
+            <strong class="route-stat__value">${escapeHtml(
+              `${progress.completedGoals}/${progress.totalGoals}`
+            )}</strong>
+          </article>
+          <article class="route-stat">
+            <span class="route-stat__label">Progreso total</span>
+            <strong class="route-stat__value">${escapeHtml(String(progress.percent))}%</strong>
+          </article>
+        </div>
+      </section>
+
+      <section class="route-current">
+        <header class="route-current__header">
+          <div>
+            <p class="route-overview__kicker">Primera experiencia por completar</p>
+            <h3 class="route-current__title">${escapeHtml(
+              progress.isComplete
+                ? "Ruta de Piano completada"
+                : firstNonEmpty(
+                    currentExperience?.label,
+                    currentExperience?.name,
+                    "Experiencia actual"
+                  )
+            )}</h3>
+            ${
+              currentExperience?.name &&
+              currentExperience.name !== currentExperience.label
+                ? `<p class="route-overview__text">${escapeHtml(currentExperience.name)}</p>`
+                : ""
+            }
+          </div>
+          <button type="button" class="btn btn--ghost btn--sm" data-route-action="refresh-route">
+            Actualizar desde Mapa
+          </button>
+        </header>
+        ${
+          currentExperience
+            ? `
+              <div class="route-history-grid">
+                <article class="route-history-card">
+                  <p class="route-history-card__title">Objetivo</p>
+                  <p class="route-overview__text">${escapeHtml(
+                    firstNonEmpty(
+                      currentExperience.objective,
+                      currentExperience.description,
+                      "Sin objetivo publicado."
+                    )
+                  )}</p>
+                </article>
+                <article class="route-history-card">
+                  <p class="route-history-card__title">Evidencia esperada</p>
+                  <p class="route-overview__text">${escapeHtml(
+                    currentExperience.evidence || "Sin evidencia publicada."
+                  )}</p>
+                </article>
+              </div>
+            `
+            : `<p class="route-component-card__done">Todas las experiencias y metas están completadas.</p>`
+        }
+      </section>
+
+      ${!progress.isComplete ? renderMapComponentGoals(route, canUpdate) : ""}
+      <section class="route-map" aria-label="Mapa dinámico de experiencias">
+        ${progress.milestones
+          .map(
+            (milestone) => `
+              <article class="route-map__step ${milestone.done ? "is-done" : milestone.unlocked ? "is-active" : ""}">
+                <div class="route-map__dot"></div>
+                <p class="route-map__label">${escapeHtml(
+                  milestone.label || `Experiencia ${milestone.experience}`
+                )}</p>
+                <p class="route-map__meta">${escapeHtml(
+                  `${milestone.completed}/${milestone.total} metas`
+                )}</p>
+              </article>
+            `
+          )
+          .join("")}
+      </section>
+
+      <section class="route-component-card">
+        <header class="route-component-card__header">
+          <div>
+            <p class="route-component-card__eyebrow">Ruta completa</p>
+            <h3 class="route-component-card__title">${escapeHtml(
+              `${experiences.length} experiencias publicadas`
+            )}</h3>
+          </div>
+          <span class="route-component-card__count">${escapeHtml(
+            `${progress.completedExperienceCount}/${progress.totalExperiences}`
+          )}</span>
+        </header>
+        <div class="route-section-list">
+          ${experiences
+            .map((experience) =>
+              renderMapPianoExperienceCard(experience, route, canUpdate)
+            )
+            .join("")}
+        </div>
+      </section>
+    </div>
+  `;
+}
+
 function renderCurrentRouteGoals(route = {}, preset = {}, components = [], permissions = {}) {
   const canUpdateRouteProgress = Boolean(permissions.canUpdateRouteProgress);
   const completedIds = new Set(
@@ -4269,6 +5460,7 @@ function renderCurrentRouteGoals(route = {}, preset = {}, components = [], permi
     .filter((item) => item.total);
 
   return `
+    ${renderWeeklyReview(route, preset.goals || [])}
     <section class="route-current">
       <header class="route-current__header">
         <div>
@@ -4525,9 +5717,7 @@ function groupGoalsByExperienceAndComponent(goals = []) {
   const orderedGoals = normalizeManualRouteGoals(goals).sort((a, b) => {
     const expDiff = Number(a.experience || 0) - Number(b.experience || 0);
     if (expDiff !== 0) return expDiff;
-    const componentDiff = toStringSafe(a.componentLabel || a.component).localeCompare(
-      toStringSafe(b.componentLabel || b.component)
-    );
+    const componentDiff = compareComponentsForDisplay(a, b);
     if (componentDiff !== 0) return componentDiff;
     return Number(a.order || 0) - Number(b.order || 0);
   });
@@ -4554,7 +5744,7 @@ function groupGoalsByExperienceAndComponent(goals = []) {
 
   return [...experienceMap.entries()].map(([experience, componentMap]) => ({
     experience,
-    components: [...componentMap.values()],
+    components: [...componentMap.values()].sort(compareComponentsForDisplay),
   }));
 }
 
@@ -4623,11 +5813,18 @@ async function completeLearningGoal(student, goalId) {
   const access = resolveUserAccess(getState()?.auth?.user);
   if (!access.canUpdateRouteProgress) return;
 
-  const routePreset = resolveRoutePreset(student, getStudentRoute(studentId));
+  const currentRoute = buildDefaultRouteState(student, getStudentRoute(studentId));
+  if (isMapManagedRoute(currentRoute) && currentRoute?.progressIdentityReady !== true) {
+    setAppError(
+      currentRoute?.progressIdentityMessage ||
+        "No se puede guardar progreso hasta confirmar el ID canónico del estudiante."
+    );
+    return;
+  }
+  const routePreset = resolveRoutePreset(student, currentRoute);
   const goal = (routePreset?.goals || GUITAR_ROUTE_PRESET).find((item) => item.id === goalId);
   if (!goal) return;
 
-  const currentRoute = buildDefaultRouteState(student, getStudentRoute(studentId));
   const completedGoalIds = new Set(currentRoute.completedGoalIds || []);
   if (completedGoalIds.has(goal.id)) return;
 
@@ -4677,6 +5874,12 @@ async function saveManualLearningRoute(student) {
   if (!access.canEditRouteStructure) return;
 
   const currentRoute = buildDefaultRouteState(student, getStudentRoute(studentId));
+  if (isMapManagedRoute(currentRoute) || isActiveMapPianoStudent(student)) {
+    setAppError(
+      "La ruta de Piano se administra únicamente desde Mapa de Experiencias."
+    );
+    return;
+  }
   const routePreset = resolveRoutePreset(student, currentRoute);
   const visualGoals = getManualGoalsFromVisualEditor();
   const textarea = viewRoot?.querySelector("[data-route-goals-editor]");
@@ -4741,11 +5944,18 @@ async function undoLearningGoal(student, goalId) {
   const access = resolveUserAccess(getState()?.auth?.user);
   if (!access.canUpdateRouteProgress) return;
 
-  const routePreset = resolveRoutePreset(student, getStudentRoute(studentId));
+  const currentRoute = buildDefaultRouteState(student, getStudentRoute(studentId));
+  if (isMapManagedRoute(currentRoute) && currentRoute?.progressIdentityReady !== true) {
+    setAppError(
+      currentRoute?.progressIdentityMessage ||
+        "No se puede guardar progreso hasta confirmar el ID canónico del estudiante."
+    );
+    return;
+  }
+  const routePreset = resolveRoutePreset(student, currentRoute);
   const goal = (routePreset?.goals || GUITAR_ROUTE_PRESET).find((item) => item.id === goalId);
   if (!goal) return;
 
-  const currentRoute = buildDefaultRouteState(student, getStudentRoute(studentId));
   const completedGoalIds = new Set(currentRoute.completedGoalIds || []);
   if (!completedGoalIds.has(goal.id)) return;
 
@@ -4817,6 +6027,16 @@ function toggleRouteHistory(student) {
 function toggleRouteEditor(student) {
   const studentId = getStudentIdentity(student);
   if (!studentId) return;
+
+  const route = buildDefaultRouteState(student, getStudentRoute(studentId));
+  if (isMapManagedRoute(route) || isActiveMapPianoStudent(student)) {
+    routeEditorState.set(studentId, false);
+    setAppError(
+      "La ruta de Piano se administra únicamente desde Mapa de Experiencias."
+    );
+    rerenderRoutePanel(student);
+    return;
+  }
 
   routeEditorState.set(studentId, !(routeEditorState.get(studentId) === true));
   rerenderRoutePanel(student);
@@ -5072,6 +6292,14 @@ function renderHistoryCard(item, processOptions = [], options = {}) {
           <button
             type="button"
             class="btn btn--ghost btn--sm"
+            data-history-action="edit-bitacora"
+            data-bitacora-id="${escapeHtml(item.id || "")}"
+          >
+            Editar
+          </button>
+          <button
+            type="button"
+            class="btn btn--ghost btn--sm"
             data-history-action="delete-bitacora"
             data-bitacora-id="${escapeHtml(item.id || "")}"
           >
@@ -5101,13 +6329,20 @@ function renderHistoryCard(item, processOptions = [], options = {}) {
       ${
         compact
           ? ""
-          : `<div class="history-preview-card__group">
+          : `<div class="history-preview-card__group" data-profile-save-scope="process:${escapeHtml(item.id)}">
               <p class="history-preview-card__group-title">Proceso</p>
               <div class="empty-state__actions">
                 <select class="field__input" data-history-process-select>
                   <option value="">Sin categorizar</option>
                   ${renderHistoryProcessOptions(processOptions, selectedProcessKey)}
                 </select>
+                <input
+                  type="time"
+                  class="field__input"
+                  aria-label="Hora de clase"
+                  data-history-time-input
+                  value="${escapeHtml(normalizeHistoryClassTime(item.horaClase || item.hora))}"
+                />
                 <button
                   type="button"
                   class="btn btn--ghost btn--sm"
@@ -5116,6 +6351,7 @@ function renderHistoryCard(item, processOptions = [], options = {}) {
                 >
                   Guardar proceso
                 </button>
+                <p class="profile-save-message" data-profile-save-message role="status" aria-live="polite"></p>
               </div>
             </div>`
       }
@@ -5214,15 +6450,27 @@ function renderHistoryListSection(label, values = []) {
   `;
 }
 
+function normalizeHistoryClassTime(value) {
+  const safeValue = toStringSafe(value);
+  return /^([01]\d|2[0-3]):[0-5]\d$/.test(safeValue) ? safeValue : "";
+}
+
 function renderProcessAssignmentControl(item, processOptions = [], selectedProcessKey = "") {
   return `
-    <details class="teaching-history-process">
+    <details class="teaching-history-process" data-profile-save-scope="process:${escapeHtml(item.id)}">
       <summary>Cambiar proceso</summary>
       <div class="teaching-history-process__body">
         <select class="field__input" data-history-process-select>
           <option value="">Sin categorizar</option>
           ${renderHistoryProcessOptions(processOptions, selectedProcessKey)}
         </select>
+        <input
+          type="time"
+          class="field__input"
+          aria-label="Hora de clase"
+          data-history-time-input
+          value="${escapeHtml(normalizeHistoryClassTime(item.horaClase || item.hora))}"
+        />
         <button
           type="button"
           class="btn btn--ghost btn--sm"
@@ -5231,6 +6479,7 @@ function renderProcessAssignmentControl(item, processOptions = [], selectedProce
         >
           Guardar proceso
         </button>
+        <p class="profile-save-message" data-profile-save-message role="status" aria-live="polite"></p>
       </div>
     </details>
   `;
@@ -5254,6 +6503,10 @@ function getCurrentStudentOverride(item = {}, student = {}) {
     student?.id,
     student?.studentId,
     student?.studentKey,
+    student?.email,
+    student?.correo,
+    student?.correoElectronico,
+    student?.mail,
   ]
     .map(toStringSafe)
     .filter(Boolean);
@@ -5414,9 +6667,6 @@ async function ensureStudentBitacorasLoaded(student) {
   const studentRef = getStudentIdentity(student);
   if (!studentRef) return;
 
-  const currentItems = getBitacorasFromState(student);
-  if (currentItems.length > 0) return;
-
   setBitacorasLoading(true);
 
   try {
@@ -5429,7 +6679,8 @@ async function ensureStudentBitacorasLoaded(student) {
     linkedStudentIds.forEach((linkedStudentId) => {
       setBitacorasForStudent(linkedStudentId, items);
     });
-    syncAcademicRecordFromHistory(student, items);
+    if (currentProfileStudentKey === studentRef) syncAcademicRecordFromHistory(student, items);
+    if (canEditProfileFields()) void synchronizeBitacoraRepertoire(items, getStudentAcademicRecordId(getStudentFromState(getState(), getStudentIdentity(student)) || student));
   } catch (error) {
     console.error("Error cargando bitácoras en profile:", error);
     setAppError(
@@ -5457,7 +6708,8 @@ async function reloadHistory(student) {
     linkedStudentIds.forEach((linkedStudentId) => {
       setBitacorasForStudent(linkedStudentId, items);
     });
-    syncAcademicRecordFromHistory(student, items);
+    if (currentProfileStudentKey === studentRef) syncAcademicRecordFromHistory(student, items);
+    if (canEditProfileFields()) void synchronizeBitacoraRepertoire(items, getStudentAcademicRecordId(getStudentFromState(getState(), getStudentIdentity(student)) || student));
   } catch (error) {
     console.error("Error recargando historial en profile:", error);
     setAppError(error?.message || "No se pudo recargar el historial.");
@@ -5466,14 +6718,19 @@ async function reloadHistory(student) {
   }
 }
 
-async function assignProcessToBitacora(student, bitacoraId, processKey = "") {
+async function assignProcessToBitacora(student, bitacoraId, processKey = "", classTime = "") {
   const safeBitacoraId = toStringSafe(bitacoraId);
   if (!safeBitacoraId) return;
+  const feedbackStudentId = getStudentIdentity(student);
+  const scope = `process:${safeBitacoraId}`;
+  if (!profileSaveFeedback.begin(feedbackStudentId, scope)) return;
+  refreshProfileSaveFeedback();
 
   try {
     clearAppError();
+    assertProfileOnline();
 
-    const currentItem = await getBitacoraById(safeBitacoraId);
+    const currentItem = await getBitacoraById(safeBitacoraId, { fromServer: true });
     if (!currentItem) {
       throw new Error("No se encontró la bitácora para actualizar su proceso.");
     }
@@ -5488,6 +6745,9 @@ async function assignProcessToBitacora(student, bitacoraId, processKey = "") {
         null
       : null;
     const currentProcess = currentItem?.process || {};
+    if (safeProcessKey && !selectedProcess) {
+      throw new Error("El proceso seleccionado ya no está disponible. Recarga la ficha antes de guardar.");
+    }
 
     const nextProcess = selectedProcess
       ? {
@@ -5530,23 +6790,93 @@ async function assignProcessToBitacora(student, bitacoraId, processKey = "") {
           programa: "",
         };
 
-    await updateBitacora(safeBitacoraId, {
-      process: nextProcess,
-      metadata: {
-        ...(currentItem?.metadata || {}),
-        manualProcessAssignment: true,
-        manualProcessAssignedAt: new Date().toISOString(),
-      },
-    });
+    const assignmentMetadata = {
+      ...(currentItem?.metadata || {}),
+      manualProcessAssignment: true,
+      manualProcessAssignedAt: new Date().toISOString(),
+    };
+    const sessionTime = normalizeHistoryClassTime(classTime);
+    const sessionFields = sessionTime
+      ? { horaClase: sessionTime, hora: sessionTime }
+      : {};
 
+    const group = isGroupBitacora(currentItem);
+    const updateOptions = { preserveAuthor: true, expectedUpdatedAt: getTimestamp(currentItem.updatedAt) };
+    let overrideKey = "";
+    if (group) {
+      overrideKey = resolveStudentOverrideKey(currentItem, student);
+      if (!overrideKey) {
+        throw new Error("No se pudo identificar al estudiante dentro de esta bitácora grupal.");
+      }
+
+      const existingOverrides = currentItem?.studentOverrides || currentItem?.overrides || {};
+      const existingOverride = existingOverrides[overrideKey] || {};
+      await updateBitacora(safeBitacoraId, {
+        studentOverrides: {
+          ...existingOverrides,
+          [overrideKey]: {
+            ...existingOverride,
+            processKey: safeProcessKey,
+          },
+        },
+        metadata: assignmentMetadata,
+        ...sessionFields,
+      }, updateOptions);
+    } else {
+      await updateBitacora(safeBitacoraId, {
+        process: nextProcess,
+        metadata: assignmentMetadata,
+        ...sessionFields,
+      }, updateOptions);
+    }
+
+    try {
+      const confirmed = await getBitacoraById(safeBitacoraId, { fromServer: true });
+      const savedProcess = group ? confirmed?.studentOverrides?.[overrideKey]?.processKey : confirmed?.process?.processKey;
+      if (!confirmed || toStringSafe(savedProcess) !== safeProcessKey ||
+        (sessionTime && normalizeHistoryClassTime(confirmed.horaClase) !== sessionTime)) {
+        throw new Error("El proceso leído no coincide con lo enviado.");
+      }
+    } catch (error) {
+      throw Object.assign(new Error("No pudimos confirmar el proceso guardado."), { code: "PROCESS_CONFIRMATION_FAILED", cause: error });
+    }
+    profileSaveFeedback.finish(feedbackStudentId, scope, "success", "Proceso guardado y verificado en Firebase.");
     await reloadHistory(student);
     renderReactiveBlocks(getState(), CONFIG, currentProfileStudentKey);
+    showSuccess("Proceso guardado y verificado en Firebase.");
   } catch (error) {
     console.error("No se pudo actualizar el proceso de la bitácora:", error);
-    setAppError(
-      error?.message || "No se pudo guardar el proceso de la bitácora."
-    );
+    const message = profileSaveErrorMessage(error);
+    profileSaveFeedback.finish(feedbackStudentId, scope, "error", message);
+    setAppError(message);
+    showError(message, { duration: 7000 });
+  } finally {
+    refreshProfileSaveFeedback();
   }
+}
+
+function resolveStudentOverrideKey(item = {}, student = {}) {
+  const itemStudentIds = normalizeStudentIds(item.studentIds || []);
+  const candidates = [
+    getStudentIdentity(student),
+    getStudentFallbackId(student),
+    student?.id,
+    student?.studentId,
+    student?.studentKey,
+    student?.email,
+    student?.correo,
+    student?.correoElectronico,
+    student?.mail,
+  ]
+    .map(toStringSafe)
+    .filter(Boolean);
+  const directMatch = candidates.find((candidate) => itemStudentIds.includes(candidate));
+  if (directMatch) return directMatch;
+
+  const studentName = normalizeText(getStudentName(student));
+  return (item.studentRefs || []).find(
+    (ref) => normalizeText(ref?.name) === studentName && itemStudentIds.includes(toStringSafe(ref?.id))
+  )?.id || "";
 }
 
 async function handleDeleteBitacoraFromProfile(student, bitacoraId) {
@@ -5631,7 +6961,22 @@ function openTextBitacorasImportModal(student) {
   const analyzeBtn = modalRoot.querySelector("[data-text-import-analyze]");
   const clearBtn = modalRoot.querySelector("[data-text-import-clear]");
   const allowDuplicates = modalRoot.querySelector("#text-bitacoras-allow-duplicates");
+  const aiBtn = modalRoot.querySelector("[data-text-import-ai]");
+  const fileStatus = modalRoot.querySelector("[data-import-files]");
+  const yearInput = modalRoot.querySelector("#text-import-year");
+  const teacherInput = modalRoot.querySelector("#text-import-teacher");
+  const studentsInput = modalRoot.querySelector("#text-import-students");
   let parsedItems = [];
+  let pendingFiles = [];
+  let aiRows = null;
+  let busy = false;
+  let previewValid = false;
+  const setBusy = value => {
+    busy = value;
+    [saveBtn, analyzeBtn, aiBtn, clearBtn, allowDuplicates, textarea, fileInput, processSelect, yearInput, teacherInput, studentsInput].forEach(node => { if (node) node.disabled = value; });
+    preview.querySelectorAll('input, textarea').forEach(node => { node.disabled = value || Boolean(aiRows?.[Number(node.dataset.importRow)]?.saved); });
+    if (!value) saveBtn.disabled = !previewValid || !parsedItems.some(item => item.canSave && !item.saved && !item.excluded);
+  };
 
   const setStatus = (message = "", type = "info") => {
     if (!status) return;
@@ -5653,6 +6998,8 @@ function openTextBitacorasImportModal(student) {
   };
 
   const analyze = () => {
+    if (busy) return;
+    aiRows = null;
     const context = getTextImportContext(student, processSelect?.value || "");
     parsedItems = parseBitacorasFromImportText(textarea?.value || "", context);
     preview.innerHTML = renderTextImportPreview(parsedItems);
@@ -5665,23 +7012,118 @@ function openTextBitacorasImportModal(student) {
       parsedItems.length && ready ? "success" : "warning"
     );
     saveBtn.disabled = !ready;
+    previewValid = true;
     setProgress({ visible: false });
   };
 
   analyzeBtn?.addEventListener("click", analyze);
-  fileInput?.addEventListener("change", async () => {
-    const files = Array.from(fileInput.files || []);
-    const text = await readTextImportFiles(files);
-    if (text && textarea) {
-      textarea.value = [textarea.value, text].filter(Boolean).join("\n\n");
-      setStatus(`${files.length} archivo(s) cargado(s). Revisa y analiza el contenido.`, "info");
+  const rebuildAiPreview = () => {
+    const context = getTextImportContext(student, processSelect?.value || "");
+    const seen = new Set();
+    parsedItems = (aiRows || []).map((row, index) => {
+      const matched = matchImportStudents(row.estudianteNombres || [], context.allStudents, student, getStudentIdentity, getStudentName);
+      const payload = buildImportedBitacoraPayload({ ...row, ...matched, aiGenerated: true }, context, index);
+      payload.title = row.label || payload.title;
+      payload.horaClase = row.horaClase || '';
+      payload.source = 'ai-document-import';
+      payload.metadata = { ...payload.metadata, aiNormalized: true, originalDate: row.dateText, sourceFiles: pendingFiles.map(f => f.name), importWarnings: [...(row.warnings || [])].filter(w => !w.startsWith('Completa')) };
+      const validation = validateImportedBitacora(payload, context);
+      if (!validImportDate(payload.fechaClase)) validation.errors.push('Completa una fecha válida, incluido el año.');
+      if (!payload.docente) validation.errors.push('Completa el docente.');
+      if (payload.content.length > CONFIG.limits.maxBitacoraLength) validation.errors.push('El contenido es demasiado extenso; corrígelo sin perder información.');
+      if (payload.title.length > CONFIG.limits.maxTitleLength) validation.errors.push('Acorta el título.');
+      const repeated = markImportDuplicate(payload, seen);
+      const duplicate = repeated || findImportedDuplicate(payload, context.existingBitacoras);
+      return { index, payload, errors: validation.errors,
+        warnings: [...(row.warnings || []).filter(w => !w.startsWith('Completa')), ...(duplicate ? ['Posible duplicado: se omitirá salvo que autorices duplicados.'] : [])],
+        duplicate, canSave: !validation.errors.length && !repeated,
+        saved: Boolean(row.saved), excluded: Boolean(row.excluded), aiRow: row };
+    });
+    preview.innerHTML = renderTextImportPreview(parsedItems);
+    previewValid = true;
+    setBusy(false);
+    const ready = parsedItems.filter(item => item.canSave && !item.excluded && !item.saved && (!item.duplicate || allowDuplicates.checked)).length;
+    setStatus(`${parsedItems.length} clases detectadas · ${ready} listas. Revisa fechas, docente, estudiantes y contenido antes de guardar.`, ready ? 'success' : 'warning');
+  };
+  aiBtn?.addEventListener('click', async () => {
+    if (busy) return;
+    setBusy(true); setStatus('La IA está leyendo y ordenando las clases. Todavía no se guarda ninguna bitácora.');
+    try {
+      const result = await callFunction('generateStudentReport', { operation: 'normalize-bitacoras', text: textarea.value,
+        files: pendingFiles, year: yearInput.value }, { timeout: 190000 });
+      if (!modalRoot.isConnected) return;
+      aiRows = result.classes;
+      aiRows.forEach(row => {
+        row.usingDefaultStudents = !row.estudianteNombres?.length;
+        row.usingDefaultYear = !row.year && Boolean(resolveImportDate({ ...row, fechaClase: '' }, 2000));
+        row.usingDefaultTeacher = !row.docente;
+        if (row.usingDefaultStudents) row.estudianteNombres = studentsInput.value.split('\n').map(v => v.trim()).filter(Boolean);
+        applyAiDefaults(row);
+      });
+      rebuildAiPreview();
+      if (!aiRows.length) setStatus((result.warnings || []).join(' ') || 'No se detectaron clases. Revisa el documento.', 'warning');
+      else if (result.warnings?.length) setStatus(result.warnings.join(' ') + ' Revisa la vista previa.', 'warning');
+    } catch (error) {
+      if (modalRoot.isConnected) setStatus(error?.message || 'No se pudo analizar. El contenido se conserva.', 'error');
+    } finally { if (modalRoot.isConnected) setBusy(false); }
+  });
+  preview.addEventListener('change', event => {
+    if (busy || !aiRows) return;
+    const field = event.target.dataset.importField, row = aiRows[Number(event.target.dataset.importRow)];
+    if (!row || !field) return;
+    if (field === 'excluded') row.excluded = !event.target.checked;
+    else if (field === 'estudianteNombres' || field.startsWith('componente')) {
+      row[field] = event.target.value.split('\n').map(v => v.trim()).filter(Boolean);
+      if (field === 'estudianteNombres') row.usingDefaultStudents = false;
     }
+    else {
+      row[field] = event.target.value;
+      if (field === 'fechaClase') row.usingDefaultYear = false;
+      if (field === 'docente') row.usingDefaultTeacher = false;
+    }
+    rebuildAiPreview();
+  });
+  const applyAiDefaults = row => {
+    if (row.saved) return;
+    if (row.usingDefaultTeacher) row.docente = teacherInput.value.trim();
+    if (row.usingDefaultYear) {
+      row.fechaClase = resolveImportDate(row, yearInput.value);
+    }
+  };
+  [yearInput, teacherInput].forEach(node => node.addEventListener('input', () => {
+    if (!aiRows || busy) return;
+    aiRows.forEach(applyAiDefaults);
+    rebuildAiPreview();
+  }));
+  processSelect.addEventListener('change', () => { if (aiRows) rebuildAiPreview(); else { previewValid = false; saveBtn.disabled = true; } });
+  studentsInput.addEventListener('change', () => {
+    if (!aiRows || busy) return;
+    aiRows.forEach(row => { if (row.usingDefaultStudents) row.estudianteNombres = studentsInput.value.split('\n').map(v => v.trim()).filter(Boolean); });
+    rebuildAiPreview();
+  });
+  textarea.addEventListener('input', () => { previewValid = false; saveBtn.disabled = true; setStatus('El texto cambió. Analízalo de nuevo antes de guardar.'); });
+  allowDuplicates.addEventListener('change', () => { if (aiRows) rebuildAiPreview(); });
+  fileInput?.addEventListener("change", async () => {
+    if (busy) return;
+    const files = Array.from(fileInput.files || []);
+    setBusy(true);
+    try {
+      const result = await readAiImportFiles(files);
+      if (result.files.length + pendingFiles.length > 4 || [...result.files, ...pendingFiles].reduce((n, f) => n + f.data.length, 0) > 7 * 1024 * 1024) throw Error('Usa hasta 4 documentos y 5 MB en total.');
+      if (result.text) textarea.value = [textarea.value, result.text].filter(Boolean).join('\n\n');
+      pendingFiles.push(...result.files);
+      fileStatus.textContent = pendingFiles.map(f => f.name).join(' · ');
+      previewValid = false;
+      setStatus('Archivos cargados. Pulsa Ordenar con IA para revisar las clases.');
+    } catch (error) { setStatus(error.message, 'error'); }
+    finally { setBusy(false); }
     fileInput.value = "";
   });
   clearBtn?.addEventListener("click", () => {
     textarea.value = "";
     if (fileInput) fileInput.value = "";
     parsedItems = [];
+    pendingFiles = []; aiRows = null; previewValid = false; fileStatus.textContent = '';
     preview.innerHTML = "";
     saveBtn.disabled = true;
     setStatus("");
@@ -5696,18 +7138,16 @@ function openTextBitacorasImportModal(student) {
     }
   });
   saveBtn?.addEventListener("click", async () => {
+    if (busy || !previewValid) return;
+    try {
     const result = await saveImportedBitacoras(student, parsedItems, {
       allowDuplicates: Boolean(allowDuplicates?.checked),
       setStatus,
       setProgress,
-      setBusy: (isBusy) => {
-        [saveBtn, analyzeBtn, clearBtn, allowDuplicates, textarea].forEach((node) => {
-          if (node) node.disabled = Boolean(isBusy);
-        });
-      },
+      setBusy,
     });
     preview.innerHTML = renderTextImportPreview(parsedItems);
-    setStatus(`${result.created} bitácoras creadas. ${result.skipped} omitidas por errores.`, "success");
+    setStatus(`${result.created} bitácoras guardadas. ${result.skipped} omitidas (sin seleccionar, errores, duplicados o ya guardadas).`, "success");
     setProgress({
       current: result.created + result.skipped,
       total: result.created + result.skipped,
@@ -5716,6 +7156,11 @@ function openTextBitacorasImportModal(student) {
       visible: true,
     });
     saveBtn.disabled = true;
+    } catch (error) {
+      preview.innerHTML = renderTextImportPreview(parsedItems);
+      setStatus(`Se detuvo el guardado: ${error.message}. Las clases ya guardadas no se repetirán al reintentar.`, 'error');
+      setBusy(false);
+    }
   });
 
   textarea?.focus();
@@ -5728,8 +7173,8 @@ function renderTextBitacorasImportModal() {
       <header class="text-bitacoras-modal__header">
         <div>
           <p class="panel-header__eyebrow">Importación administrativa</p>
-          <h2 class="panel-header__title" id="text-bitacoras-title">Agregar bitácoras desde texto</h2>
-          <p class="section-text">Pega texto de documento o filas copiadas/exportadas desde Sheets.</p>
+          <h2 class="panel-header__title" id="text-bitacoras-title">Importar bitácoras con IA</h2>
+          <p class="section-text">Sube el documento o pega el texto tal como lo escribió el docente. La IA separa y organiza las clases para que las revises antes de guardar.</p>
         </div>
         <button type="button" class="btn btn--ghost btn--sm" data-text-import-cancel>Cancelar</button>
       </header>
@@ -5742,6 +7187,13 @@ function renderTextBitacorasImportModal() {
         <small class="field__hint">Todas las bitácoras importadas quedarán asociadas a este proceso.</small>
       </label>
 
+      <div class="import-ai-defaults">
+        <label class="field"><span class="field__label">Año para las fechas que vienen sin año</span><input id="text-import-year" class="field__input" type="number" min="1900" max="2100" value="${new Intl.DateTimeFormat('en-US', { timeZone: 'America/Bogota', year: 'numeric' }).format(new Date())}" /><small class="field__hint">Se propone el año actual. Cámbialo si estas clases son de otro año: se completarán todas sus fechas automáticamente. Las fechas con año explícito se conservan.</small></label>
+        <label class="field"><span class="field__label">Docente, si no aparece en el documento</span><input id="text-import-teacher" class="field__input" placeholder="Nombre del docente" /></label>
+      </div>
+
+      <label class="field"><span class="field__label">Estudiantes, si el documento no los indica</span><textarea id="text-import-students" class="field__textarea" rows="2" placeholder="Para clases grupales: un nombre completo por línea"></textarea><small class="field__hint">Si queda vacío, se usará el estudiante del perfil abierto. Los nombres ambiguos o no encontrados deben corregirse antes de guardar.</small></label>
+
       <label class="field">
         <span class="field__label">Texto de bitácoras antiguas o datos de Sheets</span>
         <textarea
@@ -5753,15 +7205,16 @@ function renderTextBitacorasImportModal() {
       </label>
 
       <label class="field">
-        <span class="field__label">Subir archivo de texto o Sheets</span>
+        <span class="field__label">Subir documento o imagen</span>
         <input
           id="text-bitacoras-file"
           class="field__input"
           type="file"
-          accept=".txt,.csv,.tsv,text/plain,text/csv,text/tab-separated-values"
+          accept=".pdf,.png,.jpg,.jpeg,.webp,.txt,.csv,.tsv,.md,.json"
           multiple
         />
-        <small class="field__hint">Acepta .txt, .csv o .tsv. Para Google Docs o Word, copia el texto aquí o exporta como .txt.</small>
+        <small class="field__hint">PDF (incluidos escaneados), imágenes, TXT, CSV o TSV. Hasta 4 documentos y 5 MB. Para Word/Docs, pega el texto o exporta como PDF. Al pulsar Ordenar con IA se envía el contenido a la IA de Musicala para preparar la vista previa.</small>
+        <small class="field__hint" data-import-files></small>
       </label>
 
       <label class="choice-pill text-bitacoras-modal__check">
@@ -5770,6 +7223,7 @@ function renderTextBitacorasImportModal() {
       </label>
 
       <div class="text-bitacoras-modal__actions">
+        <button type="button" class="btn btn--primary" data-text-import-ai>Ordenar con IA</button>
         <button type="button" class="btn btn--ghost" data-text-import-analyze>Analizar texto</button>
         <button type="button" class="btn btn--primary" data-text-import-save disabled>Guardar bitácoras</button>
         <button type="button" class="btn btn--ghost" data-text-import-clear>Limpiar</button>
@@ -6089,6 +7543,7 @@ function buildImportFingerprint(payload = {}) {
 
   return JSON.stringify({
     fechaClase: normalizeLocalDateInput(payload.fechaClase || payload.fecha || ""),
+    horaClase: toStringSafe(payload.horaClase),
     studentIds: studentIds.sort(),
     processKey: toStringSafe(payload.processKey || payload.process?.processKey),
     docente: normalizeText(payload.docente || payload.process?.docente),
@@ -6247,7 +7702,7 @@ function buildImportedBitacoraPayload(parsed, context = {}, index = 0) {
     ...parsed,
     content: buildImportedStructuredContent(parsed),
   });
-  const docente = toStringSafe(parsed.docente || process?.docente || primaryStudent?.docente || primaryStudent?.teacher);
+  const docente = parsed.aiGenerated ? toStringSafe(parsed.docente) : toStringSafe(parsed.docente || process?.docente || primaryStudent?.docente || primaryStudent?.teacher);
   const studentIds = normalizeStudentIds(linkedStudents.map((item) => getStudentIdentity(item))).filter(Boolean);
   const studentRefs = studentIds.map((id) => {
     const matchedStudent = linkedStudents.find((item) => getStudentIdentity(item) === id) || {};
@@ -6373,11 +7828,13 @@ function findImportedDuplicate(payload, existingItems = []) {
   const targetDate = normalizeLocalDateInput(payload.fechaClase);
   const targetProcess = toStringSafe(payload.processKey || payload.process?.processKey);
   const targetTeacher = normalizeText(payload.docente || payload.process?.docente);
+  const targetTime = toStringSafe(payload.horaClase);
 
   return (existingItems || []).find((item) => {
     const itemStudents = normalizeStudentIds(item.studentIds || [item.studentId]);
     if (!itemStudents.some((id) => targetStudent.has(id))) return false;
     if (normalizeLocalDateInput(item.fechaClase) !== targetDate) return false;
+    if (targetTime && item.horaClase && targetTime !== item.horaClase) return false;
     if (toStringSafe(item.processKey || item.process?.processKey) !== targetProcess) return false;
     const itemTeacher = normalizeText(item.docente || item.process?.docente || item.teacher);
     return !targetTeacher || !itemTeacher || itemTeacher === targetTeacher;
@@ -6393,8 +7850,10 @@ function renderTextImportPreview(items = []) {
       const structured = parseStructuredContent(payload.content || "");
       const status = item.errors.length
         ? "No se guardará por errores"
+        : item.duplicate
+        ? "Posible duplicado: revisar"
         : item.warnings.length
-        ? "Tiene advertencias"
+        ? "Lista para guardar con observaciones"
         : "Lista para guardar";
 
       return `
@@ -6408,6 +7867,7 @@ function renderTextImportPreview(items = []) {
               ${escapeHtml(status)}
             </span>
           </header>
+          ${item.aiRow ? renderAiImportFields(item) : ''}
           ${payload.docente ? `<p class="text-bitacoras-preview-card__line"><strong>Docente:</strong> ${escapeHtml(payload.docente)}</p>` : ""}
           ${renderPreviewList("Estudiantes asociados", (payload.studentRefs || []).map((studentRef) => studentRef.name || studentRef.id))}
           ${renderPreviewList("Categorías detectadas", payload.etiquetas)}
@@ -6419,12 +7879,24 @@ function renderTextImportPreview(items = []) {
           ])}
           ${renderPreviewList("Canciones/obras detectadas", structured.componenteObras)}
           ${renderPreviewList("Adjuntos detectados", (payload.attachments || []).map((attachment) => attachment.name || attachment.url))}
-          ${item.warnings.length ? `<p class="text-bitacoras-preview-card__warning">${escapeHtml(item.warnings.join(". "))}</p>` : ""}
+          ${item.warnings.length ? `<p class="text-bitacoras-preview-card__warning">${escapeHtml(item.warnings.join(". "))}</p>${!item.errors.length && !item.duplicate ? '<p class="field__hint">Estas observaciones no bloquean el guardado. Puedes conservar el texto original aunque esté incompleto; no hace falta inventar lo que falta.</p>' : ''}` : ""}
           ${item.errors.length ? `<p class="text-bitacoras-preview-card__error">${escapeHtml(item.errors.join(". "))}</p>` : ""}
         </article>
       `;
     })
     .join("");
+}
+
+function renderAiImportFields(item) {
+  const row = item.aiRow, index = item.index;
+  const field = (key, label, type = 'text') => `<label class="field"><span class="field__label">${label}</span><input class="field__input" type="${type}" data-import-row="${index}" data-import-field="${key}" value="${escapeHtml(row[key] || '')}" ${item.saved ? 'disabled' : ''}/></label>`;
+  const area = (key, label, value) => `<label class="field"><span class="field__label">${label}</span><textarea class="field__textarea" rows="3" data-import-row="${index}" data-import-field="${key}" ${item.saved ? 'disabled' : ''}>${escapeHtml(value || '')}</textarea></label>`;
+  return `<label class="choice-pill"><input type="checkbox" data-import-row="${index}" data-import-field="excluded" ${!item.excluded ? 'checked' : ''} ${item.saved ? 'disabled' : ''}/> ${item.saved ? 'Ya guardada' : 'Incluir esta clase'}</label>
+    <p class="field__hint">Fecha original: ${escapeHtml(row.dateText || 'No indicada')}. Si no hay nombres en el documento, se asociará al estudiante del perfil abierto.</p>
+    <div class="import-ai-defaults">${field('fechaClase', 'Fecha de clase', 'date')}${field('horaClase', 'Hora de inicio', 'time')}${field('docente', 'Docente')}${field('label', 'Título')}</div>
+    ${area('estudianteNombres', 'Estudiantes mencionados (un nombre por línea)', (row.estudianteNombres || []).join('\n'))}
+    ${area('tareas', 'Tareas / observaciones', row.tareas)}
+    <details><summary>Revisar componentes y obras</summary>${['componenteCorporal', 'componenteTecnico', 'componenteTeorico', 'componenteObras'].map((key, i) => area(key, ['Corporal', 'Técnico', 'Teórico', 'Obras'][i], (row[key] || []).join('\n'))).join('')}</details>`;
 }
 
 function renderPreviewList(label, values = []) {
@@ -6455,22 +7927,32 @@ async function saveImportedBitacoras(student, items = [], options = {}) {
   setBitacorasLoading(true);
 
   try {
+    assertProfileOnline();
+    const latest = allowDuplicates ? [] : await getBitacorasByStudentIds(normalizeStudentIds([
+      ...getStudentLinkedIds(student), ...items.flatMap(item => item.payload?.studentIds || []),
+    ]));
     for (const item of items) {
-      if (!item.canSave || (item.duplicate && !allowDuplicates)) {
+      if (item.saved || item.excluded || !item.canSave || (!allowDuplicates && (item.duplicate || findImportedDuplicate(item.payload, latest)))) {
         skipped += 1;
         processed += 1;
         options.setProgress?.({ current: processed, total, created, skipped, visible: true });
         continue;
       }
 
-      const saved = await createBitacora(item.payload);
+      const importId = allowDuplicates ? '' : await importDocumentId(item.payload);
+      const saved = await createBitacora(item.payload, { importId });
       const normalized = normalizeBitacorasResponseShared([saved])[0] || saved;
-      normalizeStudentIds(normalized.studentIds || item.payload.studentIds).forEach((studentId) => {
-        addBitacoraForStudent(studentId, normalized);
-      });
+      latest.push(normalized);
       const fallbackId = getStudentFallbackId(student);
-      if (fallbackId) addBitacoraForStudent(fallbackId, normalized);
+      addBitacoraForStudents(
+        normalizeStudentIds([
+          ...(normalized.studentIds || item.payload.studentIds || []),
+          fallbackId,
+        ]),
+        normalized
+      );
       item.saved = true;
+      if (item.aiRow) item.aiRow.saved = true;
       created += 1;
       processed += 1;
       options.setProgress?.({ current: processed, total, created, skipped, visible: true });
@@ -6485,7 +7967,7 @@ async function saveImportedBitacoras(student, items = [], options = {}) {
   return { created, skipped };
 }
 
-function getBitacorasFromState(studentOrRef) {
+function getBitacorasFromState(studentOrRef, { scope = "active" } = {}) {
   const selectedProcess =
     studentOrRef && typeof studentOrRef === "object"
       ? resolveStudentProcess(studentOrRef, currentProfileProcessKey)
@@ -6500,46 +7982,26 @@ function getBitacorasFromState(studentOrRef) {
       : "";
 
   const applyProcessFilter = (items = []) => {
+    if (scope === "all") return items;
+
     const safeProcessKey = toStringSafe(currentProfileProcessKey);
-    const selectedDetail = normalizeText(
-      selectedProcess?.detalle || selectedProcess?.label || ""
+    const selectedDetails = [
+      selectedProcess?.detalle,
+      selectedProcess?.label,
+      selectedProcess?.arte,
+    ]
+      .map(normalizeText)
+      .filter(Boolean);
+    const studentIds = getStudentLinkedIds(studentOrRef);
+
+    return items.filter((item) =>
+      bitacoraMatchesProfileActiveProcess(item, {
+        studentIds: studentIds.length ? studentIds : [studentRef, fallbackId],
+        processKey: safeProcessKey,
+        processDetails: selectedDetails,
+        normalize: normalizeText,
+      })
     );
-
-    const filtered = items.filter((item) => {
-      if (isGroupBitacoraForStudent(item, studentRef, fallbackId)) {
-        return true;
-      }
-
-      const itemProcessKey = toStringSafe(
-        item?.process?.processKey || item?.processKey
-      );
-
-      if (safeProcessKey && itemProcessKey) {
-        return itemProcessKey === safeProcessKey;
-      }
-
-      if (!selectedDetail) return true;
-
-      const itemDetails = [
-        item?.process?.processLabel,
-        item?.process?.label,
-        item?.process?.programa,
-        item?.process?.detalle,
-        item?.process?.area,
-      ]
-        .flatMap((value) => String(value || "").split(/,|;|\n/g))
-        .map((value) => normalizeText(value))
-        .filter(Boolean);
-
-      // Mantenemos visibles los registros sin proceso para permitir categorización manual.
-      if (!itemProcessKey && !itemDetails.length) {
-        return true;
-      }
-
-      return itemDetails.includes(selectedDetail);
-    });
-
-    return filtered;
   };
 
   const selectedItems = getSelectedStudentBitacoras();
@@ -6570,20 +8032,10 @@ function getBitacorasFromState(studentOrRef) {
   return [];
 }
 
-function isGroupBitacoraForStudent(item = {}, studentRef = "", fallbackId = "") {
-  const studentIds = normalizeStudentIds(item.studentIds || [item.studentId]);
-  const studentRefs = normalizeStudentRefs(item.studentRefs || []);
-  const safeStudentRef = toStringSafe(studentRef);
-  const safeFallbackId = toStringSafe(fallbackId);
-  const belongsToStudent =
-    (safeStudentRef && studentIds.includes(safeStudentRef)) ||
-    (safeFallbackId && studentIds.includes(safeFallbackId));
-  const isGroup =
-    item.mode === CONFIG.modes.group ||
-    studentIds.length > 1 ||
-    studentRefs.length > 1;
-
-  return Boolean(isGroup && belongsToStudent);
+function bitacoraMatchesProfileActiveProcess(item = {}, options = {}) {
+  // Mantiene una única regla para el perfil y el resto de coberturas:
+  // respeta overrides grupales y enlaza claves históricas del mismo proceso.
+  return bitacoraMatchesStudentProcess(item, options);
 }
 
 function normalizeBitacorasResponse(response) {
@@ -6640,6 +8092,7 @@ function normalizeStudentOverrides(overrides = {}, allowedStudentIds = []) {
       const source = value && typeof value === "object" ? value : {};
     const normalized = {
       enabled: Boolean(source.enabled),
+      processKey: toStringSafe(source.processKey || source.processRef),
       tareas: repairVisibleText(source.tareas),
       etiquetas: normalizeTags(source.etiquetas || []).map(repairVisibleText),
       componenteCorporal: normalizeTags(source.componenteCorporal || []).map(repairVisibleText),
@@ -6650,6 +8103,7 @@ function normalizeStudentOverrides(overrides = {}, allowedStudentIds = []) {
 
       if (
         !normalized.enabled &&
+        !normalized.processKey &&
         !normalized.tareas &&
         !normalized.etiquetas.length &&
         !normalized.componenteCorporal.length &&
@@ -6825,11 +8279,30 @@ function getStudentFromState(state, preferredStudentRef = null) {
   );
 }
 
+function getFieldIcon(label = "") {
+  const normalized = String(label).toLowerCase();
+  if (normalized.includes("estado")) return "📌";
+  if (normalized.includes("edad")) return "🎂";
+  if (normalized.includes("condici")) return "🩺";
+  if (normalized.includes("proceso")) return "🎨";
+  if (normalized.includes("área") || normalized.includes("area") || normalized.includes("instrumento")) return "🎵";
+  if (normalized.includes("modalidad")) return "🏫";
+  if (normalized.includes("docente")) return "🧑‍🏫";
+  if (normalized.includes("sede")) return "📍";
+  if (normalized.includes("acudiente")) return "👤";
+  if (normalized.includes("direcci")) return "🏠";
+  if (normalized.includes("interes")) return "⭐";
+  return "";
+}
+
 function renderProfileItem(label, value) {
+  const icon = getFieldIcon(label);
   return `
     <div class="profile-grid__item">
       <dt class="profile-grid__label">${escapeHtml(label)}</dt>
-      <dd class="profile-grid__value">${escapeHtml(String(value ?? ""))}</dd>
+      <dd class="profile-grid__value">${
+        icon ? `<span class="field-ic" aria-hidden="true">${icon}</span> ` : ""
+      }${escapeHtml(String(value ?? ""))}</dd>
     </div>
   `;
 }
@@ -6888,6 +8361,10 @@ function cleanupView() {
   if (unsubscribeView) {
     unsubscribeView();
     unsubscribeView = null;
+  }
+  if (profileHistorySearchDebounceTimer) {
+    clearTimeout(profileHistorySearchDebounceTimer);
+    profileHistorySearchDebounceTimer = null;
   }
 
   viewRoot = null;
