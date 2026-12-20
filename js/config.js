@@ -6,7 +6,7 @@ const LOCAL_HOSTNAMES = new Set([
   "::1",
 ]);
 
-const APP_VERSION = "1.1.1";
+const APP_VERSION = "20261106.2-ajustes-legibles";
 
 function detectEnvironment() {
   const hostname = window.location.hostname || "";

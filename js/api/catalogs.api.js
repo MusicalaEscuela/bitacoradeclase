@@ -1,9 +1,11 @@
+import { normalizeAutomaticResources } from "../utils/automatic-activity-resources.js";
 import {
   getAppConfigCollectionName,
   getCatalogsDocumentId,
 } from "../config.js?v=20261009.1";
 
 import {
+  callFunction,
   db,
   doc,
   getDoc,
@@ -159,6 +161,7 @@ function normalizeCatalogsDocument(data = {}) {
     componenteTeoricoPorArte: normalizeCatalogGroups(normalized.componenteTeoricoPorArte),
     componenteObrasPorArte: normalizeCatalogGroups(normalized.componenteObrasPorArte),
     autoCategorias: normalizeAutoCategorias(normalized.autoCategorias),
+    autoRecursos: normalizeAutomaticResources(normalized.autoRecursos),
     updatedAt: normalized.updatedAt || null,
   };
 }
@@ -180,19 +183,23 @@ export async function getCatalogs() {
     );
   }
 
-  return normalizeCatalogsDocument(snapshot.data());
+  const directory = await callFunction('resolveHubStaffAccess', {operation:'directory'}, {timeout:60000});
+  if (!Array.isArray(directory?.docentes)) throw createCatalogsError('No se pudo verificar el directorio de Docentes HUB.');
+  return normalizeCatalogsDocument({...snapshot.data(), docentes:directory.docentes});
 }
 
 export async function saveCatalogs(input = {}) {
   const normalized = normalizeCatalogsDocument(input);
   const ref = doc(db, APP_CONFIG_COLLECTION, CATALOGS_DOCUMENT_ID);
 
+  const {docentes, ...editableCatalogs} = normalized;
   await setDoc(
     ref,
     {
-      ...normalized,
+      ...editableCatalogs,
       updatedAt: serverTimestamp(),
-    }
+    },
+    {merge:true}
   );
 
   return normalized;

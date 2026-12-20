@@ -148,7 +148,7 @@ export function slugifyReportName(value = "", fallback = "estudiante") {
  * Descarga el informe como PDF.
  * @param {{ markdown: string, studentName: string, periodLabel?: string, fileName: string }} options
  */
-export async function downloadAiReportPdf({ markdown, studentName, periodLabel = "", fileName }) {
+export async function downloadAiReportPdf({ markdown, reportTitle = "Informe de proceso", studentName, periodLabel = "", fileName }) {
   const pdfMake = await loadPdfMake();
   const generatedAt = new Intl.DateTimeFormat("es-CO", { dateStyle: "long" }).format(new Date());
   const subtitle = [periodLabel ? `Período: ${periodLabel}` : "Todo el proceso", `Generado el ${generatedAt}`].join(" · ");
@@ -156,7 +156,7 @@ export async function downloadAiReportPdf({ markdown, studentName, periodLabel =
   const definition = {
     pageSize: "LETTER",
     pageMargins: [56, 64, 56, 64],
-    info: { title: `Informe de proceso — ${studentName}`, author: "Musicala", creator: "Musicala" },
+    info: { title: `${reportTitle} — ${studentName}`, author: "Musicala", creator: "Musicala" },
     header: {
       columns: [
         { text: "MUSICALA", style: "brand" },
@@ -192,4 +192,65 @@ export async function downloadAiReportPdf({ markdown, studentName, periodLabel =
   await new Promise((resolve) => {
     pdfMake.createPdf(definition).download(`${fileName}.pdf`, resolve);
   });
+}
+
+export function buildReplacementPlanPdf({ text, studentName, process, minutes, schedule, logo }) {
+  const purple = "#48237B";
+  const muted = "#695D78";
+  const sections = String(text).split("\n").flatMap(line => {
+    if (!line.trim()) return [];
+    const timing = !/^\s*•/.test(line) && line.match(/^(.+?)\s*\((\d+)\s*(?:min(?:utos)?\.?)\)\s*$/i);
+    if (timing) return [{
+      margin: [0, 12, 0, 6],
+      table: { widths: ["*", 58], body: [[
+        { text: timing[1].trim(), bold: true, color: purple, fillColor: "#F1EAF9" },
+        { text: timing[2] + " min", bold: true, alignment: "center", color: "#FFFFFF", fillColor: purple }
+      ]] },
+      layout: "noBorders",
+      headlineLevel: 1
+    }];
+    const body = line.trim();
+    const label = body.match(/^(•\s*)?([^:]{1,42}):(.*)$/);
+    return [{ text: label ? [{ text: (label[1] || "") + label[2] + ":", bold: true }, { text: label[3] }] : body,
+      margin: [/^\s+•/.test(line) ? 14 : 0, 0, 0, 5] }];
+  });
+  const cell = (label, value) => ({
+    fillColor: "#F6F3FA", margin: [8, 6, 8, 6],
+    stack: [{ text: label, fontSize: 8, color: muted }, { text: value || "—", bold: true, color: purple, margin: [0, 3, 0, 0] }]
+  });
+  return {
+    pageSize: "LETTER",
+    pageMargins: [48, 48, 48, 52],
+    info: { title: `Planeación de reemplazo — ${studentName}`, author: "Musicala" },
+    defaultStyle: { fontSize: 10.5, lineHeight: 1.22, color: "#282038" },
+    footer: (page, total) => ({
+      columns: [{ text: "Musicala · Planeación de reemplazo" }, { text: `${page} / ${total}`, alignment: "right" }],
+      fontSize: 8, color: muted, margin: [48, 16, 48, 0]
+    }),
+    pageBreakBefore: (node, following) => node.headlineLevel === 1 && !following.length,
+    content: [
+      { columns: [{ text: "Planeación de reemplazo", fontSize: 22, bold: true, color: purple },
+        { image: logo, fit: [78, 45], width: 78 }], margin: [0, 0, 0, 16] },
+      { table: { widths: ["*", "*"], body: [
+        [cell("Estudiante", studentName), cell("Proceso", process)],
+        [cell("Fecha y hora", String(schedule || "").replace(/^Clase: /, "")), cell("Duración", `${minutes} minutos`)]
+      ] }, layout: "noBorders", margin: [0, 0, 0, 12] },
+      ...sections
+    ]
+  };
+}
+
+export async function downloadReplacementPlanPdf(options) {
+  const pdfMake = await loadPdfMake();
+  const response = await fetch(new URL("../../assets/logo.png", import.meta.url));
+  if (!response.ok) throw new Error("No se pudo cargar el logo de Musicala.");
+  const blob = await response.blob();
+  const logo = await new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = reject;
+    reader.readAsDataURL(blob);
+  });
+  const definition = buildReplacementPlanPdf({ ...options, logo });
+  pdfMake.createPdf(definition).download(`planeacion-${slugifyReportName(options.studentName)}.pdf`);
 }

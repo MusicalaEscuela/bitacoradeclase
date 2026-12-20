@@ -4426,6 +4426,26 @@
   letter-spacing: -0.01em;
 }
 
+.student-card__name-button {
+  appearance: none;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  text-align: start;
+  text-decoration: underline;
+  text-underline-offset: 0.16em;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.student-card__name-button:focus-visible {
+  outline: 2px solid var(--primary, #5b30e6);
+  outline-offset: 3px;
+}
+
 /* Chips de estado en pastel rotando color, como el rediseño */
 .student-card__badges .badge {
   border: 0;
@@ -4456,4 +4476,132 @@
 }
 .student-card__actions .btn--primary:hover {
   filter: brightness(1.04);
+}
+.route-focus-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 12px;
+  margin: 16px 0;
+}
+.route-focus-controls label { display: grid; gap: 6px; flex: 1 1 240px; min-width: 0; }
+.route-focus-controls select { width: 100%; min-width: 0; max-width: 100%; padding: 10px; border: 1px solid #dce0f3; border-radius: 12px; background: #fff; color: inherit; font: inherit; }
+.route-focus-controls > p { flex-basis: 100%; margin: 0; }
+.route-goal-check.route-goal-check--collapsible { display: block; cursor: default; }
+.route-goal-check__selection { display: flex; align-items: flex-start; gap: 0.75rem; cursor: pointer; }
+.route-goal-description { margin-top: 0.65rem; }
+.route-goal-check--collapsible .route-goal-description { margin-left: calc(18px + 0.75rem); }
+.route-goal-description summary { cursor: pointer; color: #5734c7; font-size: 0.85rem; font-weight: 700; }
+.route-goal-description p { margin: 0.65rem 0 0; }
+.route-goal-description__hide, .route-goal-description[open] .route-goal-description__show { display: none; }
+.route-goal-description[open] .route-goal-description__hide { display: inline; }
+
+.route-goal-check__selection input { flex-shrink: 0; }
+
+.initial-diagnosis-form__section { padding: 20px; margin-bottom: 24px; display: grid; gap: 16px; }
+.initial-diagnosis-form__section h3, .initial-diagnosis-form__section p { margin: 0; }
+
+.activity-resource-dialog{box-sizing:border-box;font-family:inherit;width:min(620px,calc(100% - 32px));max-height:85dvh;border:0;border-radius:20px;padding:24px;box-shadow:0 20px 80px #23154240;color:#28203d}
+.activity-resource-dialog::backdrop{background:#20133599}.activity-resource-dialog label{display:grid;gap:8px;margin:16px 0}.activity-resource-dialog input,.activity-resource-dialog textarea{font:inherit;padding:12px;border:1px solid #d5cce4;border-radius:10px;width:100%;box-sizing:border-box}.activity-resource-dialog [data-results]{max-height:30dvh;overflow:auto}.activity-resource-option{display:block;width:100%;text-align:left;background:#f5f0fb;border:1px solid #ded4eb;border-radius:10px;padding:12px;margin:6px 0;cursor:pointer;font:inherit}.activity-resource-option:focus,.activity-resource-option:hover{background:#e9ddfb}.activity-resource-actions{display:flex;gap:8px;flex-wrap:wrap}.activity-resource-actions button{padding:10px 14px;border-radius:10px;border:1px solid #d5cce4;cursor:pointer}.activity-resource-actions [data-save]{background:#654098;color:white}
+
+.activity-resource-summary{padding:14px;margin:10px 0;border:1px solid #ded4eb;border-radius:12px;background:#f8f3ff;overflow-wrap:anywhere}.activity-resource-summary p{margin:8px 0}
+.multi-value-chip [data-resource-component]{white-space:normal;text-align:left;max-width:100%;overflow-wrap:anywhere}
+
+/* Galería de muestras de proceso */
+.process-samples {
+  margin-block: 1rem;
+}
+
+.process-samples h3 {
+  margin: 0 0 0.65rem;
+}
+
+.process-samples .process-samples__grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 13rem), 1fr));
+  gap: 0.85rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.process-samples__card {
+  display: block;
+  height: 100%;
+  overflow: hidden;
+  border: 1px solid rgba(91, 48, 230, 0.18);
+  border-radius: 1rem;
+  color: #25164a;
+  background: #fff;
+  text-decoration: none;
+}
+
+.process-samples__card:hover,
+.process-samples__card:focus-visible {
+  outline: 2px solid #6941d3;
+  outline-offset: 2px;
+}
+
+.process-samples__cover {
+  position: relative;
+  display: grid;
+  place-items: center;
+  aspect-ratio: 16 / 9;
+  background: linear-gradient(125deg, #302064, #6643ba 65%, #a33b83);
+}
+
+.process-samples__cover img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.process-samples__play {
+  z-index: 1;
+  display: grid;
+  place-items: center;
+  width: 2.65rem;
+  height: 2.65rem;
+  border-radius: 50%;
+  background: #241742eb;
+  color: #fff;
+}
+
+.process-samples__caption {
+  display: grid;
+  gap: 0.25rem;
+  padding: 0.75rem 0.85rem;
+  overflow-wrap: anywhere;
+}
+
+.process-samples__caption > span {
+  color: #574579;
+  font-size: 0.85em;
+}
+
+.process-samples-input {
+  padding: 0.85rem;
+  border: 1px solid rgba(91, 48, 230, 0.18);
+  border-radius: 0.9rem;
+  background: rgba(91, 48, 230, 0.045);
+}
+
+.progress-review-modal {
+  background: #fff;
+  color: #211447;
+  width: min(760px, calc(100% - 2rem));
+}
+
+.progress-review-modal::backdrop {
+  background: rgba(15, 23, 42, 0.48);
+}
+
+.progress-review-modal [hidden] {
+  display: none !important;
+}
+
+.progress-review-modal .route-history-card {
+  margin-block: 0.65rem;
 }

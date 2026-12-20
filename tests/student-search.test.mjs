@@ -96,11 +96,18 @@ test("Recargar conserva la consulta y recupera el histórico en cada intento", a
 });
 
 test("Volver a Búsqueda con una consulta guardada también recupera el histórico", async () => {
-  const { context, state } = viewHarness();
+  let finishHistory;
+  const { context, state } = viewHarness({
+    getStudents: () => new Promise(resolve => { finishHistory = resolve; }),
+  });
   const other = { id: "otro", nombre: "Otra estudiante" };
   state.students.allIds = [other.id];
   state.students.byId = { [other.id]: other };
   await context.ensureStudentsLoaded();
+  assert.equal(state.search.filteredResults.length, 0);
+  assert.equal(typeof finishHistory, "function");
+  finishHistory([historical]);
+  await new Promise(resolve => setImmediate(resolve));
   assert.equal(state.search.filteredResults[0]?.id, historical.id);
 });
 
@@ -168,4 +175,28 @@ test("El equipo encuentra inactivos aunque RIP oculte su lista; no cambia el acc
   await api.getTeacherListStudents({ refresh: true });
   assert.equal(reads, 2);
   assert.equal(api.isStudentAllowedToLogIn(inactive), false);
+});
+
+test("la búsqueda conserva expedientes confirmados frente a alias históricos cruzados", async () => {
+  const context = apiHarness();
+  const records = [
+    { id: "canonical_a", nombre: "Alejandro Díaz Forero", estado: "Inactivo en pausa (1-3 meses)" },
+    { id: "stu_a", nombre: "Alejandro Díaz Forero", canonicalStudentId: "canonical_a" },
+    { id: "canonical_b", nombre: "Otro Estudiante" },
+    { id: "stu_b", nombre: "Otro Estudiante", canonicalStudentId: "canonical_b", legacyAliasOf: "canonical_a" },
+    { id: "historical", aliases: ["stu_a", "stu_b"] },
+  ];
+  const links = [
+    { status: "confirmed", canonicalStudentId: "canonical_a", academicRecordId: "stu_a" },
+    { status: "confirmed", canonicalStudentId: "canonical_b", academicRecordId: "stu_b" },
+  ];
+  const students = context.resolveLogicalStudents(records, links);
+  const results = students.filter(student => context.matchesStudentSearchText(
+    context.buildStudentSearchText(student), "Alejandro diaz forero"
+  ));
+  assert.equal(results.length, 1);
+  assert.equal(results[0].id, "canonical_a");
+  assert.ok(results[0].linkedStudentIds.includes("stu_a"));
+  assert.ok(!results[0].linkedStudentIds.includes("stu_b"));
+  assert.ok(students.some(student => student.id === "canonical_b" && student.linkedStudentIds.includes("stu_b")));
 });

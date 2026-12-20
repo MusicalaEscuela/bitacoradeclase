@@ -9,8 +9,14 @@ export const MAP_VIOLIN_ROUTE_TEMPLATE_ID = "mapa-violin";
 export const MAP_VIOLIN_PROGRESS_EPOCH = "mapa-violin-20260831-v1";
 export const MAP_VIOLIN_CURRICULUM_DOCUMENT = "violin";
 export const MAP_BATERIA_ROUTE_TEMPLATE_ID = "mapa-bateria";
+export const MAP_UKELELE_ROUTE_TEMPLATE_ID = "mapa-ukelele";
+export const MAP_EXPLORACION_ROUTE_TEMPLATE_ID = "mapa-exploracion-en-musica";
 export const MAP_BATERIA_PROGRESS_EPOCH = "mapa-bateria-20260918-v1";
+export const MAP_UKELELE_PROGRESS_EPOCH = "mapa-ukelele-20261115-v1";
+export const MAP_EXPLORACION_PROGRESS_EPOCH = "mapa-exploracion-en-musica-20261115-v1";
 export const MAP_BATERIA_CURRICULUM_DOCUMENT = "bateria";
+export const MAP_UKELELE_CURRICULUM_DOCUMENT = "ukelele";
+export const MAP_EXPLORACION_CURRICULUM_DOCUMENT = "exploracion-en-musica";
 
 const MAP_PIANO_SCHEMA_VERSION = 1;
 
@@ -34,6 +40,20 @@ const MAP_BATERIA_CONFIG = Object.freeze({
   progressEpoch: MAP_BATERIA_PROGRESS_EPOCH,
   label: "Batería",
   pattern: /(^|[^a-z0-9])(bateria|baterista|percusion)([^a-z0-9]|$)/,
+});
+const MAP_UKELELE_CONFIG = Object.freeze({
+  documentId: MAP_UKELELE_CURRICULUM_DOCUMENT,
+  routeTemplateId: MAP_UKELELE_ROUTE_TEMPLATE_ID,
+  progressEpoch: MAP_UKELELE_PROGRESS_EPOCH,
+  label: "Ukelele",
+  pattern: /(^|[^a-z0-9])(ukelele|ukulele)([^a-z0-9]|$)/,
+});
+const MAP_EXPLORACION_CONFIG = Object.freeze({
+  documentId: MAP_EXPLORACION_CURRICULUM_DOCUMENT,
+  routeTemplateId: MAP_EXPLORACION_ROUTE_TEMPLATE_ID,
+  progressEpoch: MAP_EXPLORACION_PROGRESS_EPOCH,
+  label: "Exploración en Música",
+  pattern: /(^|[^a-z0-9])(exploracion en musica|exploracion musical|iniciacion musical)([^a-z0-9]|$)/,
 });
 
 function text(value) {
@@ -96,6 +116,8 @@ export function isMapViolinProcess(process = null) {
   return isMapCurriculumProcess(process, MAP_VIOLIN_CONFIG);
 }
 export function isMapBateriaProcess(process = null) { return isMapCurriculumProcess(process, MAP_BATERIA_CONFIG); }
+export function isMapUkeleleProcess(process = null) { return isMapCurriculumProcess(process, MAP_UKELELE_CONFIG); }
+export function isMapExploracionProcess(process = null) { return isMapCurriculumProcess(process, MAP_EXPLORACION_CONFIG); }
 
 // A mixed legacy process needs the current registration to disambiguate it.
 // A single selected process always wins, including multi-instrument students.
@@ -105,6 +127,8 @@ export function resolveMapRouteTemplateId(process = null, rip = {}, route = {}) 
     [MAP_GUITAR_ROUTE_TEMPLATE_ID, isMapGuitarProcess],
     [MAP_VIOLIN_ROUTE_TEMPLATE_ID, isMapViolinProcess],
     [MAP_BATERIA_ROUTE_TEMPLATE_ID, isMapBateriaProcess],
+    [MAP_UKELELE_ROUTE_TEMPLATE_ID, isMapUkeleleProcess],
+    [MAP_EXPLORACION_ROUTE_TEMPLATE_ID, isMapExploracionProcess],
   ];
   const matches = candidates.filter(([, matchesProcess]) => matchesProcess(process));
   if (matches.length === 1) return matches[0][0];
@@ -214,6 +238,8 @@ export function isMapViolinRoute(route = {}) {
   return isMapCurriculumRoute(route, MAP_VIOLIN_ROUTE_TEMPLATE_ID);
 }
 export function isMapBateriaRoute(route = {}) { return isMapCurriculumRoute(route, MAP_BATERIA_ROUTE_TEMPLATE_ID); }
+export function isMapUkeleleRoute(route = {}) { return isMapCurriculumRoute(route, MAP_UKELELE_ROUTE_TEMPLATE_ID); }
+export function isMapExploracionRoute(route = {}) { return isMapCurriculumRoute(route, MAP_EXPLORACION_ROUTE_TEMPLATE_ID); }
 
 export function isMapCurriculumRoute(route = {}, routeTemplateId = "") {
   return (
@@ -240,6 +266,8 @@ export function isCurrentMapViolinProgressRecord(progress = {}, canonicalStudent
   return isCurrentMapCurriculumProgressRecord(progress, canonicalStudentId, MAP_VIOLIN_CONFIG);
 }
 export function isCurrentMapBateriaProgressRecord(progress = {}, canonicalStudentId = "") { return isCurrentMapCurriculumProgressRecord(progress, canonicalStudentId, MAP_BATERIA_CONFIG); }
+export function isCurrentMapUkeleleProgressRecord(progress = {}, canonicalStudentId = "") { return isCurrentMapCurriculumProgressRecord(progress, canonicalStudentId, MAP_UKELELE_CONFIG); }
+export function isCurrentMapExploracionProgressRecord(progress = {}, canonicalStudentId = "") { return isCurrentMapCurriculumProgressRecord(progress, canonicalStudentId, MAP_EXPLORACION_CONFIG); }
 
 export function isCurrentMapCurriculumProgressRecord(progress = {}, canonicalStudentId = "", config = {}) {
   const safeStudentId = text(canonicalStudentId);
@@ -467,6 +495,34 @@ export function adaptPublishedViolinCurriculum(payload = {}) {
 export function adaptPublishedBateriaCurriculum(payload = {}) {
   const adapted = adaptPublishedPianoCurriculum({ ...payload, routeKey: "piano", source: { ...(payload?.source || {}), slug: "piano" } });
   return { ...adapted, routeTemplateId: MAP_BATERIA_ROUTE_TEMPLATE_ID, progressEpoch: MAP_BATERIA_PROGRESS_EPOCH, presetId: MAP_BATERIA_ROUTE_TEMPLATE_ID, routeName: text(payload?.route?.name) || "Ruta de Batería", source: payload?.source && typeof payload.source === "object" ? payload.source : {} };
+}
+export function adaptPublishedUkeleleCurriculum(payload = {}) {
+  const adapted = adaptPublishedPianoCurriculum({ ...payload, routeKey: "piano", source: { ...(payload?.source || {}), slug: "piano" } });
+  return { ...adapted, routeTemplateId: MAP_UKELELE_ROUTE_TEMPLATE_ID, progressEpoch: MAP_UKELELE_PROGRESS_EPOCH, presetId: MAP_UKELELE_ROUTE_TEMPLATE_ID, routeName: text(payload?.route?.name) || "Ruta de Ukelele", source: payload?.source && typeof payload.source === "object" ? payload.source : {} };
+}
+export function adaptPublishedExploracionCurriculum(payload = {}) {
+  const adapted = adaptPublishedPianoCurriculum({ ...payload, routeKey: "piano", source: { ...(payload?.source || {}), slug: "piano" } });
+  return { ...adapted, routeTemplateId: MAP_EXPLORACION_ROUTE_TEMPLATE_ID, progressEpoch: MAP_EXPLORACION_PROGRESS_EPOCH, presetId: MAP_EXPLORACION_ROUTE_TEMPLATE_ID, routeName: text(payload?.route?.name) || "Ruta de Exploración en Música", source: payload?.source && typeof payload.source === "object" ? payload.source : {} };
+}
+
+// La carga de trabajo es individual; los hitos del currículo no se modifican.
+export function deriveMapGoalFocus(route = {}, completedGoalIds = route.completedGoalIds || []) {
+  const progress = deriveMapPianoRouteProgress(route, completedGoalIds);
+  const completed = new Set(completedGoalIds);
+  const requested = new Set(Array.isArray(route.additionalGoalIds) ? route.additionalGoalIds : []);
+  const entries = (route.experiences || []).flatMap(experience => experience.skills || []);
+  const components = progress.components.map(component => {
+    const pending = entries.filter(goal => componentDetails(goal.component).id === component.id && !completed.has(goal.id));
+    const baseGoalIds = pending.slice(0, 1).map(goal => goal.id);
+    const additionalGoalIds = pending.filter(goal => requested.has(goal.id) && !baseGoalIds.includes(goal.id)).map(goal => goal.id);
+    const activeGoalIds = [...baseGoalIds, ...additionalGoalIds];
+    return { ...component, baseGoalIds, additionalGoalIds, activeGoalIds,
+      nextAdditionalGoalId: pending.find(goal => !activeGoalIds.includes(goal.id))?.id || "" };
+  });
+  return { ...progress, components,
+    activeGoalIds: components.flatMap(component => component.activeGoalIds),
+    additionalGoalIds: entries.filter(goal => requested.has(goal.id) && !completed.has(goal.id)).map(goal => goal.id),
+  };
 }
 
 export function deriveMapPianoRouteProgress(route = {}, completedGoalIds = []) {

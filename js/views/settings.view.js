@@ -1,3 +1,6 @@
+import { callFunction as callProcessTools } from "../firebase.client.js?v=20261009.1";
+import { findAutomaticResource, setAutomaticResource } from "../utils/automatic-activity-resources.js";
+import { pickActivityResource } from "../ui/activity-resource-picker.js";
 import { CONFIG } from "../config.js?v=20261009.1";
 import { resolveUserAccess } from "../authz.js";
 import {
@@ -6,22 +9,21 @@ import {
   setAppError,
   clearAppError,
   setAppLoading,
-} from "../state.js?v=20260815.2";
+} from "../state.js?v=20261205.1-obras";
 import {
   getCatalogs,
   getEmptyCatalogs,
   saveCatalogs,
-} from "../api/catalogs.api.js";
+} from "../api/catalogs.api.js?v=20261106.1";
 import {
   listStudentAccessUsers,
-  saveTeacherAccessProfile,
-} from "../api/users.api.js";
+} from "../api/users.api.js?v=20261029.1";
 import { getStudents } from "../api/students.api.js?v=20261010.1";
 import {
   createBitacora,
   getBitacorasByStudent,
   updateBitacora,
-} from "../api/bitacoras.api.js?v=20261013.1";
+} from "../api/bitacoras.api.js?v=20261118.1-edicion";
 import {
   escapeHtml,
   isPlainObject,
@@ -45,6 +47,7 @@ let unsubscribeView = null;
 let currentSubscribe = null;
 let currentNavigateTo = null;
 let currentCatalogs = getEmptyCatalogs();
+let catalogsVerified = false;
 let currentMessage = null;
 let currentStudentAccessUsers = [];
 let currentStudentAccessSearchQuery = "";
@@ -96,10 +99,11 @@ export function destroy() {
 async function refreshCatalogs() {
   try {
     currentCatalogs = await getCatalogs();
+    catalogsVerified = true;
 
     currentMessage = null;
   } catch (error) {
-    currentCatalogs = getEmptyCatalogs();
+    catalogsVerified = false;
     currentMessage = {
       type: "warning",
       text:
@@ -219,6 +223,11 @@ function buildMarkup(state) {
           </button>
         </div>
       </header>
+      <details class="card collapsible-card" data-activity-suggestions>
+        <summary>Sugerencias de actividades</summary>
+        <div data-activity-suggestions-list></div>
+        <p data-activity-suggestions-status role="status"></p>
+      </details>
 
       <section class="settings-grid">
         <article class="card settings-summary-card">
@@ -366,51 +375,10 @@ function buildMarkup(state) {
         </article>
 
         <article class="card settings-panel">
-          <header class="panel-header">
-            <div class="panel-header__content">
-              <p class="panel-header__eyebrow">Docentes</p>
-              <h2 class="panel-header__title">Lista de docentes</h2>
-            </div>
-          </header>
-
-          <form id="settings-teacher-form" class="settings-form-grid">
-            <label class="field">
-              <span class="field__label">Nombre</span>
-              <input class="field__input" name="nombre" type="text" placeholder="Nombre completo del docente" required />
-            </label>
-            <label class="field">
-              <span class="field__label">Alias</span>
-              <input class="field__input" name="alias" type="text" placeholder="Ej: Profe Alek" />
-            </label>
-            <label class="field">
-              <span class="field__label">Email</span>
-              <input class="field__input" name="email" type="email" placeholder="correo@másicala.com" />
-            </label>
-            <div class="settings-form-actions">
-              <button type="submit" class="btn btn--secondary">Agregar docente</button>
-            </div>
-          </form>
-
-          <div class="settings-import-row">
-            <label class="field settings-import-field">
-              <span class="field__label">Importar docentes (.csv o .tsv)</span>
-              <input type="file" class="field__input" id="settings-import-teachers" accept=".csv,.tsv,text/csv,text/tab-separated-values" />
-            </label>
-            <p class="field__hint">Si el archivo tiene encabezados, usa las columnas nombre, alias, email y activo. Si no, se toma la primera columna como nombre.</p>
-          </div>
-
-          ${buildCollapsibleList({
-            listKey: "teachers-list",
-            title: "Lista actual",
-            count: teacherCount,
-            singular: "docente",
-            plural: "docentes",
-            content: `
-              <div class="settings-list" id="settings-teachers-list">
-                ${renderTeachersList(currentCatalogs.docentes)}
-              </div>
-            `,
-          })}
+          <header class="panel-header"><div class="panel-header__content"><p class="panel-header__eyebrow">Docentes</p><h2 class="panel-header__title">Acceso desde Docentes HUB</h2></div></header>
+          <p>Los docentes se habilitan, actualizan e inhabilitan en Docentes HUB. Bitácoras toma automáticamente ese directorio; no necesitas agregarlos de nuevo aquí.</p>
+          <p>Los registros anteriores conservan sus docentes. Las bajas y los vencimientos de acceso se verifican al ingresar y se sincronizan automáticamente.</p>
+          <a class="btn btn--secondary" href="https://musicala-docentes-hub.web.app" target="_blank" rel="noopener noreferrer">Abrir Docentes HUB</a>
         </article>
 
         <article class="card settings-panel settings-panel--wide">
@@ -602,11 +570,12 @@ function renderArtCatalogMatrix(catalogKey, items = []) {
         ${hiddenCount ? `Usa los botones de abajo para ver mas o filtra escribiendo.` : ""}
       </small>
     </label>
+    ${showAutoCategory ? `<p class="field__hint">Asigna un recurso por actividad y pulsa Guardar en Firebase. Se vinculará al agregar esa actividad en Bitácoras.</p>` : ""}
     <div class="settings-art-matrix ${showAutoCategory ? "settings-art-matrix--with-category" : ""}" role="table" aria-label="Asignacion por arte">
       <div class="settings-art-matrix__header" role="row">
-        <span role="columnheader">Item</span>
+        <span role="columnheader">Actividad</span>
         ${ART_AREAS.map((area) => renderArtMatrixHeaderCell(catalogKey, area)).join("")}
-        ${showAutoCategory ? `<span role="columnheader">Categoria automatica</span>` : ""}
+        ${showAutoCategory ? `<span role="columnheader">Categoría y recurso automáticos</span>` : ""}
       </div>
       ${visibleItems
         .map(
@@ -674,10 +643,12 @@ function renderArtAssignmentCheckbox(catalogKey, area, item, checked) {
         type="checkbox"
         data-art-catalog="${escapeHtml(catalogKey)}"
         data-art-key="${escapeHtml(area.key)}"
+        aria-label="${escapeHtml(area.label)} para ${escapeHtml(item)}"
         data-art-item="${escapeHtml(item)}"
         ${checked ? "checked" : ""}
       />
-      <span>${checked ? "Si" : "No"}</span>
+      <span>${checked ? "Sí" : "No"}</span>
+      <small class="settings-art-check__area" aria-hidden="true">${escapeHtml(area.label)}</small>
     </label>
   `;
 }
@@ -703,8 +674,19 @@ function renderAutoCategorySelect(catalogKey, item, selectedCategory, categories
       >
         ${options}
       </select>
+      <button type="button" class="btn btn--ghost btn--sm settings-auto-resource"
+        data-auto-resource-component="${escapeHtml(catalogKey)}"
+        data-auto-resource-activity="${escapeHtml(item)}"
+        aria-label="Recurso automático para ${escapeHtml(item)}">
+        ${escapeHtml(autoResourceLabel(catalogKey, item))}
+      </button>
     </span>
   `;
+}
+
+function autoResourceLabel(component, activity) {
+  const rule = findAutomaticResource(currentCatalogs.autoRecursos, component, activity);
+  return rule ? `📎 ${rule.title} · Cambiar` : "+ Recurso automático";
 }
 
 function getAutoCategory(catalogKey, item) {
@@ -918,7 +900,65 @@ function renderBitacoraImportSummary() {
   `;
 }
 
+const componentNames = {
+  componenteCorporal: "Corporal", componenteTecnico: "Técnico",
+  componenteTeorico: "Teórico", componenteObras: "Repertorio",
+};
+
+function bindActivitySuggestions() {
+  const panel = viewRoot.querySelector("[data-activity-suggestions]");
+  if (!panel) return;
+  const list = panel.querySelector("[data-activity-suggestions-list]");
+  const status = panel.querySelector("[data-activity-suggestions-status]");
+  async function load() {
+    status.textContent = "Cargando sugerencias…";
+    try {
+      const { items } = await callProcessTools("bitacoraProcessTools", { operation: "list-suggestions" });
+      list.innerHTML = items.map(item => `<form data-activity-review="${escapeHtml(item.id)}" class="field">
+        <label>Actividad <input class="field__input" name="label" required maxlength="160" value="${escapeHtml(item.label)}"></label>
+        <label>Componente <select class="field__input" name="component">${Object.entries(componentNames)
+          .map(([key, label]) => `<option value="${key}"${key === item.component ? " selected" : ""}>${label}</option>`).join("")}</select></label>
+        <div><button class="btn btn--primary btn--sm" name="decision" value="approve">Aprobar</button>
+        <button class="btn btn--ghost btn--sm" name="decision" value="reject" formnovalidate>Rechazar</button></div>
+      </form>`).join("");
+      status.textContent = items.length ? "" : "No hay sugerencias pendientes.";
+    } catch (error) {
+      status.textContent = error?.message || "No se pudieron cargar las sugerencias.";
+    }
+  }
+  panel.addEventListener("toggle", () => { if (panel.open) void load(); });
+  list.addEventListener("submit", async event => {
+    const form = event.target.closest("[data-activity-review]");
+    if (!form) return;
+    event.preventDefault();
+    const action = event.submitter?.value || "approve";
+    const button = event.submitter;
+    if (button) button.disabled = true;
+    try {
+      const result = await callProcessTools("bitacoraProcessTools", {
+        operation: "review-suggestion", id: form.dataset.activityReview, action,
+        label: form.elements.label.value, component: form.elements.component.value,
+      });
+      if (result.status === "approved") {
+        const component = form.elements.component.value;
+        currentCatalogs[component] = normalizeStringItems([
+          ...(currentCatalogs[component] || []), form.elements.label.value.trim().replace(/\s+/g, " "),
+        ]);
+      }
+      form.remove();
+      window.dispatchEvent(new Event("activity-suggestion-reviewed"));
+      status.textContent = result.status === "linked" ? "Ya existía. Se vinculó a la actividad del catálogo."
+        : result.status === "approved" ? "Actividad aprobada y agregada al catálogo." : "Sugerencia rechazada.";
+    } catch (error) {
+      status.textContent = error?.message || "No se pudo revisar la sugerencia.";
+    } finally {
+      if (button) button.disabled = false;
+    }
+  });
+}
+
 function bindEvents(state) {
+  bindActivitySuggestions();
   viewRoot.querySelectorAll("[data-settings-list-toggle]").forEach((button) => {
     button.addEventListener("click", () => {
       toggleSettingsList(button);
@@ -930,8 +970,6 @@ function bindEvents(state) {
   const refreshStudentAccessBtn = viewRoot.querySelector(
     "#settings-refresh-students-access-btn"
   );
-  const teacherForm = viewRoot.querySelector("#settings-teacher-form");
-  const teacherImport = viewRoot.querySelector("#settings-import-teachers");
   const bitacoraImportInput = viewRoot.querySelector("#settings-import-bitacoras");
   const bitacoraImportBtn = viewRoot.querySelector("#settings-import-bitacoras-btn");
   const studentAccessSearch = viewRoot.querySelector("#settings-student-access-search");
@@ -1019,6 +1057,12 @@ function bindEvents(state) {
         return;
       }
 
+      if (!catalogsVerified) {
+        currentMessage = {type:"warning",text:"No se han podido verificar los catálogos y el directorio. Pulsa Recargar antes de guardar para conservar la configuración existente."};
+        renderView(getState());
+        return;
+      }
+
       // Feedback inmediato: el guardado puede tardar varios segundos con
       // catalogos grandes y antes no se veia que algo estuviera pasando.
       saveBtn.disabled = true;
@@ -1030,20 +1074,7 @@ function bindEvents(state) {
           clearAppError();
           currentCatalogs = await saveCatalogs(compactCatalogsForSave(currentCatalogs));
 
-          const actor = getState()?.auth?.user || null;
-          const teachersWithEmail = (currentCatalogs.docentes || []).filter(
-            (teacher) => toStringSafe(teacher.email)
-          );
-          const accessResults = await Promise.all(
-            teachersWithEmail.map((teacher) =>
-              saveTeacherAccessProfile(teacher, actor)
-            )
-          );
-          const syncedAccesses = accessResults.filter((result) => result.updated).length;
-          currentMessage = {
-            type: "success",
-            text: `Catálogos guardados. ${syncedAccesses} acceso${syncedAccesses === 1 ? "" : "s"} docente${syncedAccesses === 1 ? "" : "s"} sincronizado${syncedAccesses === 1 ? "" : "s"}.`,
-          };
+          currentMessage = {type:"success",text:"Catálogos guardados. Los docentes y sus accesos se administran en Docentes HUB."};
           renderView(getState());
         },
         {
@@ -1074,52 +1105,6 @@ function bindEvents(state) {
     });
   }
 
-  if (teacherForm) {
-    teacherForm.addEventListener("submit", (event) => {
-      event.preventDefault();
-      const form = new FormData(teacherForm);
-      const nombre = toStringSafe(form.get("nombre"));
-      if (!nombre) return;
-
-      const teacher = {
-        id: buildCatalogId(nombre),
-        nombre,
-        alias: toStringSafe(form.get("alias")),
-        email: toStringSafe(form.get("email")),
-        activo: true,
-      };
-
-      currentCatalogs = {
-        ...currentCatalogs,
-        docentes: normalizeTeachersList([...(currentCatalogs.docentes || []), teacher]),
-      };
-      expandedSettingsPanels.add("teachers-list");
-      currentMessage = {
-        type: "info",
-        text: "Docente agregado localmente. Guarda en Firebase para dejarlo persistente.",
-      };
-      renderView(getState());
-    });
-  }
-
-  if (teacherImport) {
-    teacherImport.addEventListener("change", async (event) => {
-      const file = event.target.files?.[0];
-      if (!file) return;
-
-      const imported = await parseTeacherFile(file);
-      currentCatalogs = {
-        ...currentCatalogs,
-        docentes: normalizeTeachersList([...(currentCatalogs.docentes || []), ...imported]),
-      };
-      expandedSettingsPanels.add("teachers-list");
-      currentMessage = {
-        type: "success",
-        text: `Se importaron ${imported.length} docentes al catálogo local.`,
-      };
-      renderView(getState());
-    });
-  }
 
   if (bitacoraImportInput) {
     bitacoraImportInput.addEventListener("change", async (event) => {
@@ -1195,21 +1180,6 @@ function bindEvents(state) {
     });
   }
 
-  viewRoot.querySelectorAll("[data-remove-teacher]").forEach((button) => {
-    button.addEventListener("click", () => {
-      const key = button.getAttribute("data-remove-teacher");
-      currentCatalogs = {
-        ...currentCatalogs,
-        docentes: normalizeTeachersList(
-          (currentCatalogs.docentes || []).filter(
-            (teacher) => (teacher.id || teacher.nombre) !== key
-          )
-        ),
-      };
-      expandedSettingsPanels.add("teachers-list");
-      renderView(getState());
-    });
-  });
 
   viewRoot.querySelectorAll("[data-catalog-form]").forEach((formEl) => {
     formEl.addEventListener("submit", (event) => {
@@ -1265,6 +1235,22 @@ function bindEvents(state) {
       expandedSettingsPanels.add(`${getArtCatalogKey(catalogKey)}-matrix`);
       updateArtAssignmentInput(input);
       updateArtCatalogCount(catalogKey);
+    });
+  });
+
+  viewRoot.querySelectorAll("[data-auto-resource-component]").forEach(button => {
+    button.addEventListener("click", async () => {
+      const { autoResourceComponent: component, autoResourceActivity: activity } = button.dataset;
+      const current = findAutomaticResource(currentCatalogs.autoRecursos, component, activity);
+      const choice = await pickActivityResource(activity, current);
+      if (choice === undefined || !button.isConnected) return;
+
+      currentCatalogs = {
+        ...currentCatalogs,
+        autoRecursos: setAutomaticResource(currentCatalogs.autoRecursos, component, activity, choice?.resource, choice?.note),
+      };
+      button.textContent = autoResourceLabel(component, activity);
+      currentMessage = { type: "info", text: "Guarda en Firebase para aplicar el recurso automático." };
     });
   });
 
@@ -1325,6 +1311,7 @@ function bindEvents(state) {
         [key]: (currentCatalogs[key] || []).filter((item) => item !== value),
       };
       setAutoCategory(key, value, "");
+      currentCatalogs.autoRecursos = setAutomaticResource(currentCatalogs.autoRecursos, key, value, null);
       expandedSettingsPanels.add(`${key}-list`);
       renderView(getState());
     });
@@ -1458,6 +1445,12 @@ function renameCatalogItem(key, oldValue, newValue) {
   };
 
   // Conserva la categoria automatica apuntando al nuevo nombre del item.
+  const previousResource = findAutomaticResource(currentCatalogs.autoRecursos, key, oldValue);
+  if (previousResource) {
+    const remaining = setAutomaticResource(currentCatalogs.autoRecursos, key, oldValue, null);
+    currentCatalogs.autoRecursos = setAutomaticResource(remaining, key, newValue, previousResource, previousResource.note);
+  }
+
   const previousCategory = getAutoCategory(key, oldValue);
   if (previousCategory) {
     setAutoCategory(key, oldValue, "");
@@ -1560,7 +1553,7 @@ function updateArtAssignmentInput(input) {
   const label = input?.closest?.(".settings-art-check");
   const text = label?.querySelector?.("span");
   if (text) {
-    text.textContent = input.checked ? "Si" : "No";
+    text.textContent = input.checked ? "Sí" : "No";
   }
   label?.classList.toggle("is-checked", Boolean(input?.checked));
 }

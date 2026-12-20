@@ -1,431 +1,856 @@
 <!doctype html>
+
 <html lang="es-CO">
+
   <head>
+
     <meta charset="UTF-8" />
+
     <meta
+
       name="viewport"
+
       content="width=device-width, initial-scale=1.0"
+
     />
+
     <meta
+
       name="description"
+
       content="Bitácoras de Clase - Musicala. Plataforma interna para búsqueda de estudiantes, gestión de procesos artísticos y registro de bitácoras pedagógicas."
+
     />
+
     <meta
+
       name="theme-color"
+
       content="#ffffff"
+
     />
+
     <meta
+
       name="color-scheme"
+
       content="light"
+
     />
+
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
+
     <meta http-equiv="Pragma" content="no-cache" />
+
     <meta http-equiv="Expires" content="0" />
+
+
 
     <title>Bitácoras de Clase | Musicala</title>
 
+
+
     <link rel="preconnect" href="https://fonts.googleapis.com" />
+
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+
     <link
+
       href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Sora:wght@600;700;800&display=swap"
+
       rel="stylesheet"
+
     />
 
+
+
     <!-- ============================================================
+
          VERSIÓN DE LA APP (cache-busting).
+
          Sube este número en CADA despliegue para que todos los usuarios
+
          carguen la última versión sin tener que limpiar la caché.
+
          Debe coincidir con APP_VERSION en js/app.js.
+
          ============================================================ -->
+
     <link rel="stylesheet" href="./css/styles.css?v=20261009.1" />
+
     <link rel="stylesheet" href="./css/layout.css?v=20261009.1" />
-    <link rel="stylesheet" href="./css/components.css?v=20261013.2" />
-    <link rel="stylesheet" href="./css/forms.css?v=20261009.1" />
-    <link rel="stylesheet" href="./css/mobile-shell.css?v=20261009.1" />
+
+    <link rel="stylesheet" href="./css/components.css?v=20261207.3-avance" />
+
+    <link rel="stylesheet" href="./css/forms.css?v=202612-selector.1" />
+
+    <link rel="stylesheet" href="./css/mobile-shell.css?v=20261217.1-editor" />
+
     <link rel="stylesheet" href="./css/planeador.css?v=20261009.1" />
 
+
+
     <link rel="icon" href="data:," />
+
   </head>
 
+
+
   <body>
+
     <div class="app-shell" id="app-shell" data-app-shell>
+
       <header class="topbar" id="topbar" role="banner">
+
         <div class="topbar__inner">
+
           <div class="topbar__brand-row">
+
             <div class="topbar__brand">
+
               <div class="brand" aria-label="Identidad de Musicala">
+
                 <div class="brand__logo-wrap">
+
                   <img
+
                     src="./assets/logo.png"
+
                     alt="Logo de Musicala"
+
                     class="brand__logo"
+
                   />
+
                 </div>
+
+
 
                 <div class="brand__text">
+
                   <p class="brand__eyebrow">Musicala</p>
+
                   <p class="brand__title">Bitácoras de Clase</p>
+
                   <p class="brand__subtitle">
+
                     Seguimiento pedagógico claro, ágil y pensado para móvil
+
                   </p>
+
                 </div>
+
               </div>
+
             </div>
+
+
 
             <div class="topbar__utility">
+
               <div class="topbar__status">
+
                 <div
+
                   class="status-badge"
+
                   id="connection-status"
+
                   data-app-status
+
                   data-status="ready"
+
                   aria-live="polite"
+
                   aria-atomic="true"
+
                 >
+
                   <span class="status-badge__dot" aria-hidden="true"></span>
+
                   <span class="status-badge__text">Sistema listo</span>
+
                 </div>
+
               </div>
+
               <div class="topbar__auth-slot" data-auth-slot></div>
+
             </div>
+
           </div>
+
+
 
           <section class="route-spotlight" aria-label="Contexto de la vista actual">
+
             <div class="route-spotlight__copy">
+
               <p class="route-spotlight__eyebrow" data-app-route-kicker>
+
                 Flujo móvil
+
               </p>
+
               <h2 class="route-spotlight__title" data-app-route-title>
+
                 Todo listo para la clase
+
               </h2>
+
               <p class="route-spotlight__text" data-app-route-text>
+
                 Busca estudiantes, abre el perfil y registra la sesión desde una
+
                 interfaz más clara, viva y cómoda para usar con una sola mano.
+
               </p>
+
             </div>
+
+
 
             <div class="route-spotlight__chips">
+
               <span class="route-spotlight__chip" data-app-route-chip>
+
                 Búsqueda
+
               </span>
+
               <span
+
                 class="route-spotlight__chip route-spotlight__chip--soft"
+
                 data-app-route-context
+
               >
+
                 Mobile first
+
               </span>
+
             </div>
+
           </section>
 
+
+
           <div class="topbar__actions">
+
             <nav
+
               class="topbar__nav"
+
               data-app-nav="top"
+
               aria-label="Navegación principal"
+
             >
+
               <button
+
                 type="button"
+
                 class="nav-chip is-active"
+
                 data-route="search"
+
                 data-nav-item
+
                 aria-current="page"
+
                 title="Ir a búsqueda"
+
               >
+
                 <span class="nav-chip__icon" aria-hidden="true">
+
                   <svg viewBox="0 0 24 24" fill="none">
+
                     <path d="M11 5a6 6 0 1 0 0 12a6 6 0 0 0 0-12Z" />
+
                     <path d="m19 19-3.5-3.5" />
+
                   </svg>
+
                 </span>
+
                 <span class="nav-chip__label">Búsqueda</span>
+
               </button>
 
+
+
               <button
+
                 type="button"
+
                 class="nav-chip"
+
                 data-route="profile"
+
                 data-nav-item
+
                 title="Ir al perfil"
+
               >
+
                 <span class="nav-chip__icon" aria-hidden="true">
+
                   <svg viewBox="0 0 24 24" fill="none">
+
                     <path d="M12 12a4 4 0 1 0 0-8a4 4 0 0 0 0 8Z" />
+
                     <path d="M5 20a7 7 0 0 1 14 0" />
+
                   </svg>
+
                 </span>
+
                 <span class="nav-chip__label">Perfil</span>
+
               </button>
 
+
+
               <button
+
                 type="button"
+
                 class="nav-chip"
+
                 data-route="editor"
+
                 data-nav-item
+
                 title="Ir al editor de bitácora"
+
               >
+
                 <span class="nav-chip__icon" aria-hidden="true">
+
                   <svg viewBox="0 0 24 24" fill="none">
+
                     <path d="M4 17.5V20h2.5L18 8.5L15.5 6L4 17.5Z" />
+
                     <path d="m14.5 7 2.5 2.5" />
+
                   </svg>
+
                 </span>
+
                 <span class="nav-chip__label">Bitácora</span>
+
               </button>
 
+
+
               <button
+
                 type="button"
+
                 class="nav-chip"
+
                 data-route="compare"
+
                 data-nav-item
+
                 title="Comparar bitácoras"
+
               >
+
                 <span class="nav-chip__icon" aria-hidden="true">
+
                   <svg viewBox="0 0 24 24" fill="none">
+
                     <path d="M7 5h10" />
+
                     <path d="M7 12h10" />
+
                     <path d="M7 19h10" />
+
                     <path d="M4 5h.01" />
+
                     <path d="M4 12h.01" />
+
                     <path d="M4 19h.01" />
+
                   </svg>
+
                 </span>
+
                 <span class="nav-chip__label">Comparar</span>
+
               </button>
 
+
+
               <button
+
                 type="button"
+
                 class="nav-chip"
+
                 data-route="planeador"
+
                 data-nav-item
+
                 title="Ir al planeador docente"
+
               >
+
                 <span class="nav-chip__icon" aria-hidden="true">
+
                   <svg viewBox="0 0 24 24" fill="none">
+
                     <path d="M5 4h11l3 3v13H5z" />
+
                     <path d="M8 9h8" />
+
                     <path d="M8 13h8" />
+
                     <path d="M8 17h5" />
+
                   </svg>
+
                 </span>
+
                 <span class="nav-chip__label">Planeador</span>
+
               </button>
 
+
+
               <button
+
                 type="button"
+
                 class="nav-chip"
+
                 data-route="settings"
+
                 data-nav-item
+
                 title="Ir a configuración"
+
               >
+
                 <span class="nav-chip__icon" aria-hidden="true">
+
                   <svg viewBox="0 0 24 24" fill="none">
+
                     <path d="M12 9.25a2.75 2.75 0 1 0 0 5.5a2.75 2.75 0 0 0 0-5.5Z" />
+
                     <path d="M19.4 15a1 1 0 0 0 .2 1.1l.1.1a2 2 0 0 1-2.8 2.8l-.1-.1a1 1 0 0 0-1.1-.2a1 1 0 0 0-.6.9V20a2 2 0 1 1-4 0v-.2a1 1 0 0 0-.6-.9a1 1 0 0 0-1.1.2l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1 1 0 0 0 .2-1.1a1 1 0 0 0-.9-.6H4a2 2 0 1 1 0-4h.2a1 1 0 0 0 .9-.6a1 1 0 0 0-.2-1.1l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1 1 0 0 0 1.1.2a1 1 0 0 0 .6-.9V4a2 2 0 1 1 4 0v.2a1 1 0 0 0 .6.9a1 1 0 0 0 1.1-.2l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1 1 0 0 0-.2 1.1a1 1 0 0 0 .9.6H20a2 2 0 1 1 0 4h-.2a1 1 0 0 0-.9.6Z" />
+
                   </svg>
+
                 </span>
+
                 <span class="nav-chip__label">Configuración</span>
+                <span class="activity-suggestion-count" data-activity-suggestion-count aria-hidden="true" hidden></span>
+
               </button>
+
             </nav>
+
           </div>
+
         </div>
+
       </header>
 
+
+
+      <details class="panel panel--compact" id="guia-docentes" style="margin: 0 auto 1rem; width: min(96%, 72rem); padding: 1rem;">
+        <summary style="cursor: pointer; font-weight: 700;">Guía para docentes · Cómo usar Bitácoras</summary>
+        <div style="margin-top: .75rem; display: grid; gap: .75rem;">
+          <p>Deja un registro pedagógico que ayude al estudiante y al equipo a continuar el proceso.</p>
+          <ol style="padding-inline-start: 1.5rem; display: grid; gap: .45rem;">
+            <li><strong>Antes de la clase.</strong> En <strong>Búsqueda</strong>, selecciona al estudiante y revisa su proceso y la bitácora anterior. Usa el <strong>Planeador</strong> para preparar el objetivo y las actividades.</li>
+            <li><strong>Después de la clase.</strong> En <strong>Bitácora</strong>, verifica el estudiante, el proceso y la fecha. Si fue grupal, revisa quiénes quedaron incluidos.</li>
+            <li><strong>Registra lo que ocurrió.</strong> Escribe qué trabajaron, qué avance observaste y qué necesita refuerzo. Ejemplo: «Mantuvo el pulso durante ocho compases con metrónomo».</li>
+            <li><strong>Deja un siguiente paso.</strong> En <strong>Tareas / Observaciones</strong>, indica qué practicar y cómo saber que se logró. Si compartes un recurso, verifica que corresponda a la actividad.</li>
+            <li><strong>Revisa y guarda.</strong> Verifica que el texto corresponde a la clase, pulsa <strong>Guardar bitácora</strong> y comprueba que aparece en el historial.</li>
+          </ol>
+          <p><strong>Para revisar avances.</strong> Usa <strong>Comparar</strong> para consultar el progreso entre clases. Si necesitas corregir una bitácora, edita el registro existente cuando tu cuenta tenga permiso.</p>
+          <p><strong>Cuida lo que escribes.</strong> Limita el registro a información pedagógica. Si usas un borrador de IA, verifica las fechas, las actividades y los avances antes de compartirlo.</p>
+        </div>
+      </details>
+
       <main
+
         class="workspace workspace--single"
+
         id="app-main"
+
         data-app-root
+
         role="main"
+
       >
+
         <section class="app-hero" aria-labelledby="app-hero-title">
+
           <div class="app-hero__content">
+
             <p class="section-eyebrow">Bitácoras de clase</p>
+
             <h2 class="app-hero__title" id="app-hero-title">
+
               Plataforma de seguimiento pedagógico
+
             </h2>
+
             <p class="app-hero__description">
+
               Consulten estudiantes, revisen su proceso artístico y registren
+
               observaciones sin convertir cada búsqueda en una expedición
+
               administrativa.
+
             </p>
+
           </div>
+
+
 
           <div class="app-hero__stats" aria-label="Resumen general del sistema">
+
             <article class="hero-stat-card">
+
               <p class="hero-stat-card__label">Módulo activo</p>
+
               <p class="hero-stat-card__value">Búsqueda</p>
+
             </article>
 
+
+
             <article class="hero-stat-card">
+
               <p class="hero-stat-card__label">Estado</p>
+
               <p class="hero-stat-card__value">Operativo</p>
+
             </article>
 
+
+
             <article class="hero-stat-card">
+
               <p class="hero-stat-card__label">Flujo</p>
+
               <p class="hero-stat-card__value">Perfil + Bitácora</p>
+
             </article>
+
           </div>
+
         </section>
+
+
 
         <section class="app-content" aria-label="Contenido principal de la aplicación">
+
           <div class="app-view-frame" id="app-view-frame" aria-live="polite">
+
             <div class="empty-state empty-state--soft" data-initial-state>
+
               <div class="empty-state__icon" aria-hidden="true">🎼</div>
+
               <h2 class="empty-state__title">Bitácoras listas para cargar</h2>
+
               <p class="empty-state__text">
+
                 Estamos preparando la vista principal del sistema para que
+
                 cargue la búsqueda, el perfil y el editor sin dramas
+
                 innecesarios.
+
               </p>
+
             </div>
+
           </div>
+
         </section>
+
       </main>
 
+
+
       <footer class="app-footer" role="contentinfo">
+
         <div class="app-footer__inner">
+
           <p class="app-footer__text">
-            Musicala · seguimiento pedagógico moderno, claro y listo para clase
+
+            <strong>Bitácoras de Clase</strong> <span>· Musicala</span>
+
           </p>
-          <p class="app-footer__text" id="app-version">v0.1.0</p>
+
+          
+
         </div>
+
       </footer>
 
+
+
       <nav class="bottom-nav" data-app-nav="bottom" aria-label="Navegación inferior">
+
         <button
+
           type="button"
+
           class="bottom-nav__item is-active"
+
           data-route="search"
+
           aria-current="page"
+
           title="Ir a búsqueda"
+
         >
+
           <span class="bottom-nav__icon" aria-hidden="true">
+
             <svg viewBox="0 0 24 24" fill="none">
+
               <path d="M11 5a6 6 0 1 0 0 12a6 6 0 0 0 0-12Z" />
+
               <path d="m19 19-3.5-3.5" />
+
             </svg>
+
           </span>
+
           <span class="bottom-nav__label">Buscar</span>
+
         </button>
 
+
+
         <button
+
           type="button"
+
           class="bottom-nav__item"
+
           data-route="profile"
+
           title="Ir al perfil"
+
         >
+
           <span class="bottom-nav__icon" aria-hidden="true">
+
             <svg viewBox="0 0 24 24" fill="none">
+
               <path d="M12 12a4 4 0 1 0 0-8a4 4 0 0 0 0 8Z" />
+
               <path d="M5 20a7 7 0 0 1 14 0" />
+
             </svg>
+
           </span>
+
           <span class="bottom-nav__label">Perfil</span>
+
         </button>
 
+
+
         <button
+
           type="button"
+
           class="bottom-nav__item"
+
           data-route="editor"
+
           title="Ir al editor de bitácora"
+
         >
+
           <span class="bottom-nav__icon" aria-hidden="true">
+
             <svg viewBox="0 0 24 24" fill="none">
+
               <path d="M4 17.5V20h2.5L18 8.5L15.5 6L4 17.5Z" />
+
               <path d="m14.5 7 2.5 2.5" />
+
             </svg>
+
           </span>
+
           <span class="bottom-nav__label">Bitácora</span>
+
         </button>
 
+
+
         <button
+
           type="button"
+
           class="bottom-nav__item"
+
           data-route="compare"
+
           title="Comparar bitácoras"
+
         >
+
           <span class="bottom-nav__icon" aria-hidden="true">
-            <svg viewBox="0 0 24 24" fill="none">
-              <path d="M7 5h10" />
-              <path d="M7 12h10" />
-              <path d="M7 19h10" />
-              <path d="M4 5h.01" />
-              <path d="M4 12h.01" />
-              <path d="M4 19h.01" />
-            </svg>
+
+            <svg viewBox="0 0 24 24" fill="none"><path d="M3 6h8M3 12h5M3 18h8m3-9 3-3 3 3m-6 6 3 3 3-3M17 6v12"/></svg>
+
           </span>
+
           <span class="bottom-nav__label">Comparar</span>
+
         </button>
 
+
+
         <button
+
           type="button"
+
           class="bottom-nav__item"
+
           data-route="planeador"
+
           title="Ir al planeador docente"
+
         >
+
           <span class="bottom-nav__icon" aria-hidden="true">
-            <svg viewBox="0 0 24 24" fill="none">
-              <path d="M5 4h11l3 3v13H5z" />
-              <path d="M8 9h8" />
-              <path d="M8 13h8" />
-              <path d="M8 17h5" />
-            </svg>
+
+            <svg viewBox="0 0 24 24" fill="none"><rect x="4" y="5" width="16" height="15" rx="2"/><path d="M8 3v4m8-4v4M4 10h16m-12 4h4m-4 3h7"/></svg>
+
           </span>
+
           <span class="bottom-nav__label">Planear</span>
+
         </button>
 
+
+
         <button
+
           type="button"
+
           class="bottom-nav__item"
+
           data-route="settings"
+
           title="Ir a configuración"
+
         >
+
           <span class="bottom-nav__icon" aria-hidden="true">
+
             <svg viewBox="0 0 24 24" fill="none">
+
               <path d="M12 9.25a2.75 2.75 0 1 0 0 5.5a2.75 2.75 0 0 0 0-5.5Z" />
+
               <path d="M19.4 15a1 1 0 0 0 .2 1.1l.1.1a2 2 0 0 1-2.8 2.8l-.1-.1a1 1 0 0 0-1.1-.2a1 1 0 0 0-.6.9V20a2 2 0 1 1-4 0v-.2a1 1 0 0 0-.6-.9a1 1 0 0 0-1.1.2l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1 1 0 0 0 .2-1.1a1 1 0 0 0-.9-.6H4a2 2 0 1 1 0-4h.2a1 1 0 0 0 .9-.6a1 1 0 0 0-.2-1.1l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1 1 0 0 0 1.1.2a1 1 0 0 0 .6-.9V4a2 2 0 1 1 4 0v.2a1 1 0 0 0 .6.9a1 1 0 0 0 1.1-.2l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1 1 0 0 0-.2 1.1a1 1 0 0 0 .9.6H20a2 2 0 1 1 0 4h-.2a1 1 0 0 0-.9.6Z" />
+
             </svg>
+
           </span>
+
           <span class="bottom-nav__label">Ajustes</span>
+                <span class="activity-suggestion-count" data-activity-suggestion-count aria-hidden="true" hidden></span>
+
         </button>
+
       </nav>
+
     </div>
 
+
+
     <div
+
       id="alerts-root"
+
       class="alerts-root"
+
       aria-live="polite"
+
       aria-atomic="true"
+
     ></div>
 
+
+
     <div
+
       id="global-loader"
+
       class="global-loader is-hidden"
+
       aria-hidden="true"
+
       data-global-loader
+
     >
+
       <div
+
         class="global-loader__backdrop"
+
         aria-hidden="true"
+
       ></div>
 
+
+
       <div
+
         class="global-loader__card"
+
         role="status"
+
         aria-live="polite"
+
       >
+
         <div class="loader-spinner" aria-hidden="true"></div>
+
         <p class="global-loader__text">Cargando información...</p>
+
       </div>
+
     </div>
 
+
+
     <noscript>
+
       <div class="noscript-warning" role="alert">
+
         Esta aplicación necesita JavaScript para funcionar correctamente.
+
       </div>
+
     </noscript>
 
+
+
     <!-- Mantén ?v= igual al token de las hojas de estilo y a APP_VERSION en app.js -->
-    <script type="module" src="./js/app.js?v=20261021.1"></script>
+
+    <script type="module" src="./js/app.js?v=20261215.1-primera-clase"></script>
+
   </body>
+
 </html>
+

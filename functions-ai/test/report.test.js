@@ -13,6 +13,12 @@ assert.equal(report.resolveAccess({ role: "acudiente", studentIds: ["s1", "s2"] 
 assert.equal(report.resolveAccess({ role: "estudiante", studentIds: ["s1"] }, ["s9"]).allowed, false);
 assert.equal(report.resolveAccess({ role: "student", studentId: "s1" }, ["s1"]).allowed, true);
 assert.equal(report.resolveAccess({ role: "docente" }, ["s1"]).allowed, false);
+const replacement = { replacement: true };
+assert.equal(report.resolveAccess({ role: "docente" }, ["s1"], replacement).kind, "teacher");
+assert.equal(report.resolveAccess({ role: "teacher", active: false }, ["s1"], replacement).allowed, false);
+assert.equal(report.resolveAccess({ role: "teacher", hubAccessExpiresAt: 1 }, ["s1"], replacement).allowed, false);
+assert.equal(report.resolveAccess({ role: "acudiente", studentId: "s1" }, ["s1"], replacement).allowed, false);
+assert.equal(report.resolveAccess({ role: "admin" }, ["s1"], replacement).kind, "admin");
 
 // Validación
 assert.ok(report.validateRequest({ dossier }).error);

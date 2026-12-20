@@ -1,3 +1,5 @@
+import { getDocsFromServer } from "https://www.gstatic.com/firebasejs/12.7.0/firebase-firestore.js";
+import { hasRequiredComponent, requiredComponentMessage } from "../utils/required-components.js";
 // js/api/bitacoras.api.js
 
 import {
@@ -36,18 +38,17 @@ import {
   getTimestamp,
 } from "../utils/shared.js";
 import { getBitacoraParticipantIds } from "../utils/bitacora-coverage.js?v=20260731.2";
-import { getState, updateStudentProfile, setAppError } from "../state.js?v=20260815.2";
+import { getState, updateStudentProfile, setAppError } from "../state.js?v=20261205.1-obras";
 
 const repertoireSyncCompleted = new Map();
 const repertoireSyncPending = new Set();
 
 export async function synchronizeBitacoraRepertoire(records = [], studentId = '') {
   const candidates = new Map(records.filter(record =>
-    /COMPONENTE\s+(?:DE\s+)?OBRAS\s*:\s*\S/i.test(record.content || record.contenido || '') ||
-    record.componenteObras?.length || Object.values(record.studentOverrides || {}).some(value => value?.enabled && value.componenteObras?.length)
-  ).filter(record => record.id).map(record => {
+    Object.values(record.metadata?.repertoireSelections || {}).some(works => Array.isArray(works) && works.length)
+  ).map(record => {
     const scope = JSON.stringify([getCurrentUser()?.uid,studentId,record.id]);
-    const version = JSON.stringify([record.content || record.contenido || '',record.componenteObras,record.studentOverrides,record.studentIds]);
+    const version = JSON.stringify([record.content || record.contenido || '',record.componenteObras,record.studentOverrides,record.studentIds,record.metadata?.repertoireSelections]);
     return [record.id,{scope,version,token:JSON.stringify([scope,version])}];
   }));
   const ids = [...candidates.keys()].filter(id => {
@@ -58,7 +59,7 @@ export async function synchronizeBitacoraRepertoire(records = [], studentId = ''
   try {
     for (let start = 0; start < ids.length; start += 40) {
       const requestedAt = Date.now();
-      const result = await callFunction('generateStudentReport', {operation:'sync-bitacora-repertoire',bitacoraIds:ids.slice(start,start+40),studentId}, {timeout:190000});
+      const result = await callFunction('syncBitacoraRepertoire', {bitacoraIds:ids.slice(start,start+40),studentId}, {timeout:190000});
       for (const updated of result.students || []) {
         const current = getState()?.students?.byId?.[updated.id];
         const canonical = getState()?.students?.byId?.[current?.canonicalStudentId];
@@ -347,6 +348,10 @@ function normalizeBitacoraPayload(input = {}, options = {}) {
     });
   }
 
+  if (!hasRequiredComponent(content, studentOverrides)) {
+    throw createApiError(requiredComponentMessage, { code: "BITACORA_REQUIRES_COMPONENT" });
+  }
+
   if (!content) {
     throw createApiError("La bitácora no puede guardarse sin contenido.", {
       code: "BITACORA_REQUIRES_CONTENT",
@@ -405,6 +410,11 @@ function normalizeBitacoraPayload(input = {}, options = {}) {
     title,
     content,
     fechaClase,
+    profesorKey: safeString(input.profesorKey),
+    ripRegistroIds: uniqueStrings(safeArray(input.ripRegistroIds)),
+    classLogKeys: uniqueStrings(safeArray(input.classLogKeys)),
+    classCounters: isPlainObject(input.classCounters) ? input.classCounters : {},
+    expectedClassLogIds: uniqueStrings(safeArray(input.expectedClassLogIds)),
     date: fechaClase,
     // Contrato de conciliación: hora local de la clase en formato HH:mm.
     // Si un registro histórico no tiene hora, se conserva vacío; nunca se inventa.
@@ -654,15 +664,16 @@ export async function getBitacorasByStudentIds(studentIds = [], options = {}) {
   for (let index = 0; index < safeStudentIds.length; index += 30) {
     chunks.push(safeStudentIds.slice(index, index + 30));
   }
+  const read = options.fromServer ? getDocsFromServer : getDocs;
   const snapshots = await Promise.all(
     chunks.flatMap((studentIdChunk) => [
-      getDocs(
+      read(
         query(
           bitacorasRef,
           where("studentIds", "array-contains-any", studentIdChunk)
         )
       ),
-      getDocs(
+      read(
         query(
           bitacorasRef,
           where("studentId", "in", studentIdChunk)
@@ -745,9 +756,25 @@ export async function createBitacora(bitacoraData, options = {}) {
     updatedAt: serverTimestamp(),
   });
 
-  const record = { id: docRef.id, ...payload, createdAt: new Date(), updatedAt: new Date() };
-  await synchronizeBitacoraRepertoire([record]);
+  const record = await readSavedBitacora(docRef, { id: docRef.id, ...payload, createdAt: new Date(), updatedAt: new Date() });
+  if (options.waitForRepertoireSync === false) {
+    // La escritura ya fue confirmada. La sincronización secundaria conserva
+    // su aviso de error y se reintenta al abrir el perfil si queda pendiente.
+    void synchronizeBitacoraRepertoire([record]);
+  } else {
+    await synchronizeBitacoraRepertoire([record]);
+  }
   return record;
+}
+
+async function readSavedBitacora(ref, fallback) {
+  try {
+    const snapshot = await getDocFromServer(ref);
+    if (snapshot.exists()) return normalizeBitacoraRecord(snapshot);
+  } catch (error) {
+    console.warn("La escritura se completó, pero no se pudo leer su versión del servidor.", error);
+  }
+  return fallback;
 }
 
 /**
@@ -792,8 +819,12 @@ export async function updateBitacora(bitacoraId, updates = {}, options = {}) {
     normalized = normalizeBitacoraPayload(merged, options);
     transaction.update(ref, { ...normalized, updatedAt: serverTimestamp() });
   });
-  const record = { id: safeBitacoraId, ...normalized, createdAt: current?.createdAt || null, updatedAt: new Date() };
-  await synchronizeBitacoraRepertoire([record]);
+  const record = await readSavedBitacora(ref, { id: safeBitacoraId, ...normalized, createdAt: current?.createdAt || null, updatedAt: new Date() });
+  if (options.waitForRepertoireSync === false) {
+    void synchronizeBitacoraRepertoire([record]);
+  } else {
+    await synchronizeBitacoraRepertoire([record]);
+  }
   return record;
 }
 

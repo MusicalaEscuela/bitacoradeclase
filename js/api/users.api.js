@@ -1,4 +1,5 @@
 import {
+  callFunction,
   collection,
   db,
   doc,
@@ -123,7 +124,7 @@ async function listAllUserAccessProfiles() {
   return dedupeUserAccessProfiles(snapshot.docs.map(normalizeUserAccess));
 }
 
-export async function getUserAccessProfile(authUser = null) {
+async function getLegacyUserAccessProfile(authUser = null) {
   const uid = toStringSafe(authUser?.uid);
   const email = normalizeAccessEmail(authUser?.email);
 
@@ -151,6 +152,21 @@ export async function getUserAccessProfile(authUser = null) {
   }
 
   return null;
+}
+
+// HUB is authoritative for teaching access. Existing administrative profiles
+// retain their local scope; a cached teacher profile never grants fallback access.
+export async function getUserAccessProfile(authUser = null) {
+  const local = await getLegacyUserAccessProfile(authUser);
+  const adminRoles = new Set(['admin','administrator','administrador','administradora','administrative','administrativo','administrativa','direction','direccion','dirección']);
+  if (local && adminRoles.has(local.role) && local.active !== false) return local;
+  try {
+    const result = await callFunction('resolveHubStaffAccess', {}, {timeout:60000});
+    return result?.profile || null;
+  } catch (error) {
+    if (isPermissionDeniedError(error)) return null;
+    throw error;
+  }
 }
 
 export async function listStudentAccessUsers() {

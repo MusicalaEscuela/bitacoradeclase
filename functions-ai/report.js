@@ -18,10 +18,11 @@ const ADMIN_ROLES = [
   "direccion", "dirección",
 ];
 
+const TEACHER_ROLES = ["teacher", "docente", "profesor", "profesora"];
 const STUDENT_ROLES = ["student", "estudiante", "acudiente", "guardian", "parent"];
 
 const MAX_DOSSIER_CHARS = 150000;
-const DAILY_LIMIT = Object.freeze({ admin: 60, student: 8 });
+const DAILY_LIMIT = Object.freeze({ admin: 60, teacher: 10, student: 8 });
 
 const TONES = Object.freeze({
   tecnico:
@@ -44,11 +45,18 @@ function linkedStudentIds(profile = {}) {
 
 // studentIds: todos los IDs con que el cliente conoce al estudiante (canónico
 // y alias). Basta con que uno esté vinculado a la cuenta.
-function resolveAccess(profile, studentIds = []) {
+function resolveAccess(profile, studentIds = [], { replacement = false } = {}) {
   if (!profile) return { allowed: false, reason: "Tu cuenta no tiene un perfil de acceso." };
   if (profile.active === false) return { allowed: false, reason: "Tu acceso está inactivo." };
   const role = text(profile.role).toLowerCase();
   if (ADMIN_ROLES.includes(role)) return { allowed: true, kind: "admin", studentId: studentIds[0] };
+  if (replacement) {
+    const expiry = Number(profile.hubAccessExpiresAt || 0);
+    if (TEACHER_ROLES.includes(role) && Number.isFinite(expiry) && (!expiry || expiry >= Date.now())) {
+      return { allowed: true, kind: "teacher", studentId: studentIds[0] };
+    }
+    return { allowed: false, reason: "Solo el equipo docente activo y administración pueden preparar clases de reemplazo." };
+  }
   if (STUDENT_ROLES.includes(role)) {
     const linked = linkedStudentIds(profile);
     const match = studentIds.find((id) => linked.includes(id));

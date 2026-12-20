@@ -3,13 +3,17 @@ const assert=require('node:assert/strict');
 const {extractWorks,mergeRepertoire,teacherVisible,syncFromBitacoras,removeRepertoireWork}=require('../repertoire-sync');
 const original={nombre:'Canción A',estado:'lograda',prioridad:'alta',notas:'Conservar',fechaInicio:'2026-01-01',fechaLogro:'2026-02-01'};
 assert.deepEqual(extractWorks({content:'COMPONENTE DE OBRAS:\n\nCOMPONENTE TEORICO: Lectura'}),[]);
-assert.deepEqual(extractWorks({content:'TAREAS / OBSERVACIONES: no es una canción\n\nCOMPONENTE DE OBRAS: Canción A, Cancion a; Obra B\n\nCOMPONENTE TEORICO: lectura'}),['Cancion a','Obra B']);
-const group={content:'COMPONENTE DE OBRAS: Común',studentOverrides:{a:{enabled:true,componenteObras:['Solo A']},b:{enabled:true,componenteObras:['Solo B']}}};
+assert.deepEqual(extractWorks({metadata:{repertoireSelections:{a:['Obra B']}},content:'TAREAS / OBSERVACIONES: no es una canción\n\nCOMPONENTE DE OBRAS: Canción A, Cancion a; Obra B\n\nCOMPONENTE TEORICO: lectura'},['a']),['Obra B']);
+const group={metadata:{repertoireSelections:{a:['Común','Solo A'],b:['Solo B']}},content:'COMPONENTE DE OBRAS: Común',studentOverrides:{a:{enabled:true,componenteObras:['Solo A']},b:{enabled:true,componenteObras:['Solo B']}}};
 assert.deepEqual(extractWorks(group,['a']),['Común','Solo A']);
-assert.deepEqual(extractWorks(group,['b']),['Común','Solo B']);
+assert.deepEqual(extractWorks(group,['b']),['Solo B']);
 const first=mergeRepertoire([{repertorioProceso:[original]}],[' CANCION A ','Obra B'],[],'2026-10-18');
+assert.deepEqual(extractWorks({content:'COMPONENTE DE OBRAS: Obra sin autorizar'},['a']),[]);
 assert.equal(first.items.length,2);assert.deepEqual(first.items[0],original);
 assert.equal(first.items[1].estado,'proceso');assert.equal(first.items[1].fechaInicio,'2026-10-18');
+const scoped = mergeRepertoire([{repertorioProceso:[original]}], ['Obra nueva'], [], '2026-10-18', 'musica-piano');
+assert.equal(scoped.items[1].processKey, 'musica-piano');
+assert.deepEqual(scoped.items[0], original);
 const retry=mergeRepertoire([{repertorioProceso:first.items}],['Canción A','Obra B'],first.seen);
 assert.equal(retry.items.length,2);
 const renamed=mergeRepertoire([{repertorioProceso:[{...original,nombre:'Nombre corregido'},first.items[1]]}],['Canción A','Obra B'],first.seen);
@@ -25,7 +29,7 @@ const records={
  'students/stu_ana':{canonicalStudentId:'canonical',identityLinkStatus:'confirmed',repertorioProceso:[original]},
  'students/b':{rip:{showInTeacherLists:true}},
  'student_identity_links/canonical':{canonicalStudentId:'canonical',status:'confirmed',academicRecordId:'stu_ana'},
- 'bitacoras/log':{...group,studentIds:['stu_ana','b'],fechaClase:'2026-10-18',studentOverrides:{stu_ana:{enabled:true,componenteObras:['Solo A']},b:{enabled:true,componenteObras:['Solo B']}}},
+ 'bitacoras/log':{...group,metadata:{repertoireSelections:{stu_ana:['Común','Solo A'],b:['Solo B']}},studentIds:['stu_ana','b'],fechaClase:'2026-10-18',studentOverrides:{stu_ana:{enabled:true,componenteObras:['Solo A']},b:{enabled:true,componenteObras:['Solo B']}}},
 };
 let writes=0;
 const snapshot=ref=>({exists:!!records[ref.path],data:()=>structuredClone(records[ref.path])});
@@ -43,6 +47,7 @@ const db={collection:name=>({doc:id=>({path:name+'/'+id,get:async()=>snapshot({p
  assert.ok(!records['students/canonical'].repertoire.includes('Solo B'));
  assert.ok(records['students/b'].repertoire.includes('Solo B'));
  assert.ok(!records['students/b'].repertoire.includes('Solo A'));
+ assert.ok(!records['students/b'].repertoire.includes('Común'));
  assert.equal(records['students/canonical'].repertorioProceso[0].estado,'lograda');
  assert.equal(records['students/canonical'].nombre,'Ana');
  const count=writes;await syncFromBitacoras(db,{serverTimestamp:()=> 'server'},options);

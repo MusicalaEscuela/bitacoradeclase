@@ -19,13 +19,14 @@ import {
   clearAppError,
   setAuthUser,
   setAuthReady,
-} from "./state.js?v=20260815.2";
+} from "./state.js?v=20261205.1-obras";
 import {
   loginWithGoogle,
   logoutUser,
   observeAuth,
+  callFunction,
 } from "./firebase.client.js?v=20261009.1";
-import { getUserAccessProfile } from "./api/users.api.js";
+import { getUserAccessProfile } from "./api/users.api.js?v=20261029.1";
 
 // ============================================================
 // VERSIÓN DE LA APP (cache-busting).
@@ -33,7 +34,7 @@ import { getUserAccessProfile } from "./api/users.api.js";
 // todos los usuarios carguen la última versión sin limpiar la caché.
 // Debe coincidir con el ?v= de las hojas de estilo y del script en index.html.
 // ============================================================
-export const APP_VERSION = "20261021.1";
+export const APP_VERSION = "20261215.1-primera-clase";
 
 const appModules = {
   views: new Map(),
@@ -267,6 +268,8 @@ function enforcePrimaryFlowNav() {
 function bindGlobalEvents() {
   document.addEventListener("click", handleGlobalClick);
   document.addEventListener("keydown", handleGlobalKeydown);
+  document.addEventListener("visibilitychange", refreshSuggestionCount);
+  window.addEventListener("activity-suggestion-reviewed", refreshSuggestionCount);
 }
 
 function bindHashRouting() {
@@ -339,12 +342,56 @@ async function handleGlobalClick(event) {
   }
 }
 
+let suggestionSession = null;
+
+function renderSuggestionCount(count = 0) {
+  const title = count === 1 ? "1 sugerencia de actividad pendiente"
+    : `${count} sugerencias de actividades pendientes`;
+  document.querySelectorAll("[data-activity-suggestion-count]").forEach(badge => {
+    badge.hidden = count === 0;
+    badge.textContent = count ? (count > 99 ? "99+" : String(count)) : "";
+    const button = badge.closest("button");
+    if (!button) return;
+    button.title = count ? title : "Ir a configuración";
+    if (count) button.setAttribute("aria-label", `Configuración, ${title}`);
+    else button.removeAttribute("aria-label");
+  });
+}
+
+async function refreshSuggestionCount() {
+  const session = suggestionSession;
+  if (!session || document.hidden) return;
+  const request = ++session.request;
+  try {
+    const result = await callFunction("bitacoraProcessTools", { operation: "count-suggestions" });
+    if (suggestionSession === session && session.request === request &&
+        Number.isSafeInteger(result?.count) && result.count >= 0) {
+      renderSuggestionCount(result.count);
+    }
+  } catch (error) {
+    if (suggestionSession === session && session.request === request &&
+        String(error?.code || "").endsWith("permission-denied")) renderSuggestionCount();
+  }
+}
+
+function syncSuggestionSession(user) {
+  const uid = resolveUserAccess(user).canManageSettings ? user.uid : "";
+  if ((suggestionSession?.uid || "") === uid) return;
+  if (suggestionSession) clearInterval(suggestionSession.timer);
+  suggestionSession = uid ? { uid, request: 0 } : null;
+  renderSuggestionCount();
+  if (!suggestionSession) return;
+  suggestionSession.timer = setInterval(refreshSuggestionCount, 60000);
+  void refreshSuggestionCount();
+}
+
 function handleStateChange(state) {
   updateDocumentTitle(state);
   updateNavState(state);
   updateRouteSpotlight(state);
   updateStatus(state);
   updateAuthButton(state);
+  syncSuggestionSession(state?.auth?.user);
 }
 
 function initAuth() {
@@ -421,6 +468,11 @@ async function handleObservedAuthUser(user) {
         )})`
       );
 
+      const pendingClass = readPendingClassLink();
+      if (pendingClass) {
+        await navigateTo(CONFIG.routes.editor, { replaceHash: true, payload: { pendingClass } });
+        return;
+      }
       const currentView =
         getState()?.app?.currentView || CONFIG.app.defaultRoute;
 
@@ -1021,3 +1073,22 @@ function getSelectedStudentLabel(student) {
 }
 
 export { initApp, navigateTo };
+
+function readPendingClassLink() {
+  const value = new URL(window.location.href).searchParams.get("clasePendiente");
+  if (!value) return null;
+  try {
+    if (value.length > 6000) throw new Error("Enlace demasiado largo.");
+    const data = JSON.parse(value);
+    if (!data || typeof data !== "object" || !/^\d{4}-\d{2}-\d{2}$/.test(data.fecha) ||
+        typeof data.studentId !== "string" || !data.studentId ||
+        typeof data.studentName !== "string" || typeof data.docente !== "string" ||
+        (data.hora && !/^([01]\d|2[0-3]):[0-5]\d$/.test(data.hora))) {
+      throw new Error("Datos de clase incompletos.");
+    }
+    return data;
+  } catch (error) {
+    setAppError("El enlace de la clase pendiente no es válido. Ábrelo de nuevo desde Pendientes.");
+    return null;
+  }
+}

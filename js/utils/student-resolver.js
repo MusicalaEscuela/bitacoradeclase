@@ -313,13 +313,27 @@ export function resolveLogicalStudents(records = [], identityLinkRecords = []) {
       )
   );
   const confirmedLinkByMember = new Map();
+  const confirmedCanonicalByRoot = new Map();
+
+  // Reserve each confirmed canonical identity before evaluating legacy links.
+  confirmedLinks.forEach(({ canonicalStudentId }) => {
+    const id = toStringSafe(canonicalStudentId);
+    if (byId.has(id)) confirmedCanonicalByRoot.set(id, id);
+  });
 
   const link = (left, right, evidence) => {
     if (!byId.has(left) || !byId.has(right) || left === right) return;
+    const leftRoot = find(left);
+    const rightRoot = find(right);
+    const leftCanonical = confirmedCanonicalByRoot.get(leftRoot);
+    const rightCanonical = confirmedCanonicalByRoot.get(rightRoot);
+    if (leftCanonical && rightCanonical && leftCanonical !== rightCanonical) return;
     const pairKey = [left, right].sort().join("|");
     if (!evidenceByPair.has(pairKey)) evidenceByPair.set(pairKey, new Set());
     evidenceByPair.get(pairKey).add(evidence);
     union(left, right);
+    const canonical = leftCanonical || rightCanonical;
+    if (canonical) confirmedCanonicalByRoot.set(find(left), canonical);
   };
 
   confirmedLinks.forEach((confirmedLink) => {
@@ -342,6 +356,8 @@ export function resolveLogicalStudents(records = [], identityLinkRecords = []) {
   items.forEach((item) => {
     EXPLICIT_SINGLE_LINK_FIELDS.forEach((field) => {
       const target = toStringSafe(item.data[field]);
+      const canonical = toStringSafe(item.data.canonicalStudentId);
+      if (field === "legacyAliasOf" && byId.has(canonical) && canonical !== target) return;
       if (target) link(item.id, target, field);
     });
 

@@ -1,3 +1,10 @@
+import { DIAGNOSIS_FIELDS, diagnosisForStudent } from "../utils/initial-diagnosis.js?v=20261101.1";
+import { readRepertoireEntries } from "../utils/repertoire-entries.js";
+import { callFunction as callProcessTools } from "../firebase.client.js?v=20261009.1";
+import { collectProcessSamples, parseProcessSamples, renderProcessSamples } from "../utils/process-samples.js";
+import { addStudentProcessSample, listStudentProcessSamples } from "../api/process-samples.api.js";
+import { filterOverrideResources, safeResourceUrl } from "../utils/activity-resources.js";
+import { cleanReplacementPlan } from "../utils/replacement-plan.js?v=20261114.3";
 // js/views/profile.view.js
 import { getWeeklyReview } from "../utils/weekly-review.js?v=20261019.3";
 import { readAiImportFiles, validImportDate, resolveImportDate, matchImportStudents, importDocumentId } from "../utils/ai-bitacoras-import.js?v=20261018.3";
@@ -23,7 +30,7 @@ import {
   setStudentProfile,
   setStudentRoute,
   updateStudentProfile,
-} from "../state.js?v=20260815.2";
+} from "../state.js?v=20261205.1-obras";
 import {
   getBitacoraById,
   getBitacorasByStudentIds,
@@ -31,7 +38,7 @@ import {
   updateBitacora,
   deleteBitacora,
   synchronizeBitacoraRepertoire,
-} from "../api/bitacoras.api.js?v=20261019.2";
+} from "../api/bitacoras.api.js?v=20261118.1-edicion";
 import {
   getStudentProfile,
   updateStudentTeacher,
@@ -48,42 +55,57 @@ import {
 import {
   getCatalogs,
   getEmptyCatalogs,
-} from "../api/catalogs.api.js";
+} from "../api/catalogs.api.js?v=20261029.1";
 import {
   getMapPianoProgressRecord,
   getMapGuitarProgressRecord,
   getMapViolinProgressRecord,
   getMapBateriaProgressRecord,
+  getMapUkeleleProgressRecord,
+  getMapExploracionProgressRecord,
   getStudentRouteRecord,
   saveMapPianoProgressRecord,
   saveMapGuitarProgressRecord,
   saveMapViolinProgressRecord,
   saveMapBateriaProgressRecord,
+  saveMapUkeleleProgressRecord,
+  saveMapExploracionProgressRecord,
   saveStudentRouteProgressRecord,
+  addMapRouteObjective,
+  removeMapRouteObjectives,
   saveStudentRouteRecord,
-} from "../api/student-routes.api.js?v=20260918.1";
-import { getPublishedPianoCurriculum, getPublishedGuitarCurriculum, getPublishedViolinCurriculum, getPublishedBateriaCurriculum } from "../api/map-curriculum.api.js?v=20260918.1";
+} from "../api/student-routes.api.js?v=20261026.3";
+import { getPublishedPianoCurriculum, getPublishedGuitarCurriculum, getPublishedViolinCurriculum, getPublishedBateriaCurriculum, getPublishedUkeleleCurriculum, getPublishedExploracionCurriculum } from "../api/map-curriculum.api.js?v=20260918.1";
 import {
   deriveMapPianoRouteProgress,
+  deriveMapGoalFocus,
   resolveMapRouteTemplateId,
   getMapPianoProgressIdentity,
   isMapPianoProcess,
   isMapGuitarProcess,
   isMapViolinProcess,
   isMapBateriaProcess,
+  isMapUkeleleProcess,
+  isMapExploracionProcess,
   isMapPianoRoute,
   isMapGuitarRoute,
   isMapViolinRoute,
   isMapBateriaRoute,
+  isMapUkeleleRoute,
+  isMapExploracionRoute,
   MAP_GUITAR_PROGRESS_EPOCH,
   MAP_GUITAR_ROUTE_TEMPLATE_ID,
   MAP_VIOLIN_PROGRESS_EPOCH,
   MAP_VIOLIN_ROUTE_TEMPLATE_ID,
   MAP_BATERIA_PROGRESS_EPOCH,
+  MAP_UKELELE_PROGRESS_EPOCH,
+  MAP_EXPLORACION_PROGRESS_EPOCH,
   MAP_BATERIA_ROUTE_TEMPLATE_ID,
+  MAP_UKELELE_ROUTE_TEMPLATE_ID,
+  MAP_EXPLORACION_ROUTE_TEMPLATE_ID,
   MAP_PIANO_PROGRESS_EPOCH,
   MAP_PIANO_ROUTE_TEMPLATE_ID,
-} from "../utils/map-piano-route.js?v=20261019.4";
+} from "../utils/map-piano-route.js?v=20261026.2";
 import {
   escapeHtml,
   firstNonEmpty,
@@ -125,7 +147,7 @@ import {
   splitDelimitedRows,
 } from "../utils/bitacoras-import.js";
 import { callFunction } from "../firebase.client.js?v=20261009.1";
-import { downloadAiReportPdf } from "../utils/ai-report-pdf.js?v=20261004.1";
+import { downloadAiReportPdf, downloadReplacementPlanPdf } from "../utils/ai-report-pdf.js?v=20261114.4";
 import { showSuccess, showError } from "../ui/alerts.ui.js";
 import {
   captureProfileDrafts, restoreProfileDrafts, ProfileSaveFeedback, profileSaveErrorMessage,
@@ -148,6 +170,7 @@ let unsubscribeView = null;
 let currentNavigateTo = null;
 let currentSubscribe = null;
 let currentProfileStudentKey = null;
+let routeLoadVersion = 0;
 let currentProfileProcessKey = "";
 let currentProfileHistorySearchQuery = "";
 let showAllProfileHistoryProcesses = false;
@@ -688,7 +711,15 @@ const CELLO_LEARNING_ROUTE = Object.freeze({
 const CANTO_ROUTE_PRESET = Object.freeze({
   id: "canto_ruta_v1",
   routeName: "Ruta de aprendizaje - Canto",
-  goals: buildGoalsFromLearningRoute(CANTO_LEARNING_ROUTE, "canto_ruta_v1"),
+  goals: [
+    ...buildGoalsFromLearningRoute(CANTO_LEARNING_ROUTE, "canto_ruta_v1"),
+    {"id": "canto-tecnica-nota-sostenida", "component": "tecnico", "componentLabel": "Técnico", "section": "Nota sostenida", "experience": 1, "order": 100, "title": "Sostener una nota afinada", "description": "Sostiene una nota en una altura cómoda durante cuatro pulsos, con afinación estable y sin apretar la voz.", "achievement": "Sostiene una nota en una altura cómoda durante cuatro pulsos, con afinación estable y sin apretar la voz."},
+    {"id": "canto-tecnica-segundas", "component": "tecnico", "componentLabel": "Técnico", "section": "Segundas cantadas", "experience": 1, "order": 101, "title": "Cantar segundas ascendentes y descendentes", "description": "Imita y repite un patrón de dos notas separadas por una segunda con una referencia inicial.", "achievement": "Imita y repite un patrón de dos notas separadas por una segunda con una referencia inicial."},
+    {"id": "canto-tecnica-terceras", "component": "tecnico", "componentLabel": "Técnico", "section": "Terceras cantadas", "experience": 1, "order": 102, "title": "Cantar terceras ascendentes y descendentes", "description": "Reproduce el salto de tercera en ambas direcciones y vuelve a la nota inicial con afinación reconocible.", "achievement": "Reproduce el salto de tercera en ambas direcciones y vuelve a la nota inicial con afinación reconocible."},
+    {"id": "canto-tecnica-voz-pecho", "component": "tecnico", "componentLabel": "Técnico", "section": "Voz de pecho", "experience": 1, "order": 103, "title": "Explorar la voz de pecho", "description": "Canta un motivo breve en una zona grave o media cómoda, con volumen moderado y sin empujar la voz.", "achievement": "Canta un motivo breve en una zona grave o media cómoda, con volumen moderado y sin empujar la voz."},
+    {"id": "canto-tecnica-voz-cabeza", "component": "tecnico", "componentLabel": "Técnico", "section": "Voz de cabeza", "experience": 1, "order": 104, "title": "Explorar la voz de cabeza", "description": "Repite un motivo ligero en una zona cómoda de voz de cabeza, con emisión clara y sin forzar la altura.", "achievement": "Repite un motivo ligero en una zona cómoda de voz de cabeza, con emisión clara y sin forzar la altura."},
+    {"id": "canto-tecnica-voz-mixta", "component": "tecnico", "componentLabel": "Técnico", "section": "Voz mixta", "experience": 1, "order": 105, "title": "Explorar la transición hacia la voz mixta", "description": "Realiza un deslizamiento suave entre registros y aplica una coordinación cómoda en un motivo breve, con guía docente.", "achievement": "Realiza un deslizamiento suave entre registros y aplica una coordinación cómoda en un motivo breve, con guía docente."}
+  ],
 });
 
 const CELLO_ROUTE_PRESET = Object.freeze({
@@ -738,7 +769,11 @@ export async function beforeEnter({ payload, navigateTo } = {}) {
   // rápido. Antes de pintar el perfil resolvemos sus expedientes confirmados;
   // de lo contrario un canónico sincronizado sin procesos se vería como
   // "Proceso general" y ocultaría su historial por proceso.
-  student = await ensureStudentLoadedForProfile(getStudentIdentity(student));
+  const [loadedStudent] = await Promise.all([
+    ensureStudentLoadedForProfile(getStudentIdentity(student)),
+    ensureCatalogsLoaded(),
+  ]);
+  student = loadedStudent;
   state = getState();
   if (!student || !canViewStudent(state?.auth?.user, getStudentIdentity(student))) {
     setAppError("No se pudo cargar el perfil completo del estudiante.");
@@ -755,7 +790,6 @@ export async function beforeEnter({ payload, navigateTo } = {}) {
   currentProfileStudentKey = getStudentIdentity(student);
   currentProfileProcessKey =
     resolveStudentProcess(student, requestedProcessRef)?.processKey || "";
-  await ensureCatalogsLoaded();
 }
 
 async function ensureStudentLoadedForProfile(studentRef) {
@@ -823,9 +857,24 @@ export async function render({
       ?.processKey || "";
 
   await ensureCatalogsLoaded();
-  root.innerHTML = buildProfileMarkup(student, safeState, safeConfig);
+  const resumeEditor = payload?.resumeEditor?.studentId === getStudentIdentity(student)
+    ? payload.resumeEditor : null;
+  root.innerHTML = buildProfileMarkup(student, safeState, safeConfig, resumeEditor);
 
-  bindProfileEvents(student);
+  bindProfileEvents(student, resumeEditor);
+  if (resumeEditor) {
+    const section = [...root.querySelectorAll("[data-process-shortcut-panel]")]
+      .find(panel => panel.dataset.processShortcutPanel === payload.processSection);
+    if (section) {
+      section.open = true;
+      requestAnimationFrame(() => {
+        if (!section.isConnected) return;
+        section.scrollIntoView({ block: "nearest" });
+        section.querySelector("summary")?.focus({ preventScroll: true });
+      });
+    }
+  }
+  void setupProcessGallery(root, student);
   renderStudentWorkSuggestions(student).then((html) => {
     const target = viewRoot?.querySelector("#profile-work-suggestions");
     if (!target) return;
@@ -932,7 +981,74 @@ async function ensureCatalogsLoaded() {
   return cachedCatalogs;
 }
 
-function buildProfileMarkup(student, state, config) {
+async function setupProcessGallery(root, student) {
+  const panel = root.querySelector("#profile-process-gallery");
+  if (!panel) return;
+  const gallery = panel.querySelector("[data-process-gallery-list]");
+  const feedback = panel.querySelector("[data-process-gallery-feedback]");
+  const form = panel.querySelector("form");
+  const legacy = () => getBitacorasFromState(student, { scope: "all" });
+  const draw = (samples) => {
+    gallery.innerHTML = renderProcessSamples(collectProcessSamples(legacy(), samples), escapeHtml, { heading: false })
+      || '<p class="section-text">Todavía no hay videos.</p>';
+  };
+  const studentId = getStudentIdentity(student);
+  // El historial puede terminar de cargar después de la galería.
+  panel.addEventListener("process-history-loaded", () => draw(samples));
+  let samples = [];
+  let ready = false;
+  if (form) {
+    const submit = form.querySelector("button");
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (!ready || submit.disabled || !canEditProfileFields()) return;
+      const title = form.elements.namedItem("title").value.trim();
+      const url = form.elements.namedItem("url").value.trim();
+      const [sample] = parseProcessSamples((title ? title + " | " : "") + url) || [];
+      if (!sample || sample.url.length > 2000 || title.includes("|")) {
+        feedback.textContent = "Escribe un enlace HTTPS válido y un título sin el carácter |.";
+        return;
+      }
+      if (collectProcessSamples(legacy(), samples).some(item => item.url === sample.url)) {
+        feedback.textContent = "Ese video ya está en la galería.";
+        return;
+      }
+      submit.disabled = true;
+      try {
+        await addStudentProcessSample(studentId, sample);
+        samples = [sample, ...samples];
+        form.reset();
+        draw(samples);
+        feedback.textContent = "Video agregado a la galería.";
+      } catch (error) {
+        console.warn("No se pudo guardar la muestra de proceso", error);
+        feedback.textContent = "No se pudo guardar el video. Intenta de nuevo.";
+      } finally {
+        submit.disabled = false;
+      }
+    });
+  }
+  try {
+    samples = await listStudentProcessSamples(studentId);
+    draw(samples);
+    ready = true;
+    if (form) form.querySelector("button").disabled = false;
+    feedback.textContent = "";
+  } catch (error) {
+    console.warn("No se pudo cargar la galería de proceso", error);
+    draw(samples);
+    feedback.textContent = "No se pudo cargar la galería completa. Vuelve a abrir la ficha para reintentar.";
+  }
+}
+
+function processGalleryForm() {
+  return '<form class="field process-samples-input">'
+    + '<label class="field">Título del video <input class="field__input" name="title" type="text" maxlength="120" placeholder="Ej. Ensayo de guitarra"></label>'
+    + '<label class="field">Enlace del video <input class="field__input" name="url" type="url" maxlength="2000" placeholder="https://" required></label>'
+    + '<div><button class="btn btn--primary" type="submit" disabled>Agregar video</button></div></form>';
+}
+
+function buildProfileMarkup(student, state, config, resumeEditor) {
   const bitacoras = getBitacorasFromState(student);
   const historyBitacoras = getBitacorasFromState(student, {
     scope: showAllProfileHistoryProcesses ? "all" : "active",
@@ -953,6 +1069,10 @@ function buildProfileMarkup(student, state, config) {
   const activeProcessLabel = toStringSafe(
     activeProcess?.label || activeProcess?.detalle || activeProcess?.arte || "Proceso"
   );
+
+  const resumeButton = resumeEditor
+    ? '<button type="button" class="btn btn--ghost btn--sm" data-profile-resume-editor>Volver a la bitácora</button>'
+    : "";
 
   return `
     <section class="view-shell view-shell--profile">
@@ -980,7 +1100,7 @@ function buildProfileMarkup(student, state, config) {
           </p>
           <div class="profile-quick-header__actions">
             <button type="button" class="btn btn--ghost btn--sm" id="profile-back-btn">
-              ← Volver
+              ${resumeEditor ? "← Volver a la bitácora" : "← Volver"}
             </button>
             ${
               access.role === CONFIG.roles.admin
@@ -1007,23 +1127,35 @@ function buildProfileMarkup(student, state, config) {
             </div>
           </details>
 
-          <details class="card profile-route-preview collapsible-card" open>
+          <details class="card profile-route-preview collapsible-card" data-process-shortcut-panel="objectives" ${!resumeEditor ? "open" : ""}>
             <summary class="panel-header collapsible-card__summary">
               <h2 class="panel-header__title">🎯 Objetivos actuales</h2>
             </summary>
+            ${resumeButton}
             <div id="profile-route-preview-content">
               ${renderCurrentRoutePreview(student)}
             </div>
           </details>
 
-          <details class="card profile-repertoire-card collapsible-card">
+          <details class="card profile-repertoire-card collapsible-card" data-process-shortcut-panel="repertoire">
             <summary class="panel-header collapsible-card__summary">
               <h2 class="panel-header__title">🎼 Repertorio del proceso</h2>
             </summary>
+            ${resumeButton}
             <div id="profile-repertoire-content">
               ${renderStudentRepertoireCard(student, access)}
             </div>
           </details>
+          <details class="card collapsible-card" id="profile-process-gallery" data-process-shortcut-panel="samples">
+            <summary class="panel-header collapsible-card__summary">
+              <h2 class="panel-header__title">Muestras de proceso</h2>
+            </summary>
+            ${resumeButton}
+            <div data-process-gallery-list></div>
+            ${canEditProfileFields() ? processGalleryForm() : ""}
+            <p data-process-gallery-feedback class="section-text" role="status">Cargando videos…</p>
+          </details>
+
           <div id="profile-work-suggestions"></div>
 
           <details class="card profile-quick-actions collapsible-card">
@@ -1098,7 +1230,7 @@ function buildProfileMarkup(student, state, config) {
   `;
 }
 
-function bindProfileEvents(student) {
+function bindProfileEvents(student, resumeEditor) {
   if (!viewRoot) return;
 
   const backBtn = viewRoot.querySelector("#profile-back-btn");
@@ -1143,11 +1275,17 @@ function bindProfileEvents(student) {
     loadInternalNotes(student);
   }
 
-  if (backBtn) {
-    backBtn.addEventListener("click", () => {
+  const back = () => {
+    if (resumeEditor) {
+      currentNavigateTo?.(CONFIG.routes.editor, { ...resumeEditor, replaceHash: true });
+    } else {
       goToSearch();
-    });
-  }
+    }
+  };
+  backBtn?.addEventListener("click", back);
+  viewRoot.querySelectorAll("[data-profile-resume-editor]").forEach(button => {
+    button.addEventListener("click", back);
+  });
 
   if (openEditorBtn) {
     openEditorBtn.addEventListener("click", () => {
@@ -1164,6 +1302,12 @@ function bindProfileEvents(student) {
   if (processSelect) {
     processSelect.addEventListener("change", async () => {
       currentProfileProcessKey = toStringSafe(processSelect.value);
+      repertoireProcessByStudent.delete(getStudentIdentity(student));
+      if (repertoireContainer) {
+        const current = getStudentFromState(getState(), getStudentIdentity(student)) || student;
+        repertoireContainer.innerHTML = renderStudentRepertoireCard(current, resolveUserAccess(getState()?.auth?.user));
+        refreshProfileSaveFeedback();
+      }
       await Promise.all([reloadHistory(student), reloadLearningRoute(student)]);
       renderReactiveBlocks(getState(), CONFIG, currentProfileStudentKey);
     });
@@ -1197,6 +1341,14 @@ function bindProfileEvents(student) {
   }
 
   if (repertoireContainer) {
+    repertoireContainer.addEventListener("change", (event) => {
+      if (!event.target.matches("[data-repertoire-process]")) return;
+      repertoireProcessByStudent.set(getStudentIdentity(student), event.target.value);
+      const current = getStudentFromState(getState(), getStudentIdentity(student)) || student;
+      repertoireContainer.innerHTML = renderStudentRepertoireCard(current, resolveUserAccess(getState()?.auth?.user));
+      refreshProfileSaveFeedback();
+      repertoireContainer.querySelector("[data-repertoire-process]")?.focus();
+    });
     repertoireContainer.addEventListener("click", async (event) => {
       const addButton = event.target.closest("[data-repertoire-add]");
       if (addButton) {
@@ -1353,6 +1505,17 @@ function bindProfileEvents(student) {
       return;
     }
 
+    if (event.target.closest("[data-profile-replacement]")) {
+      openReplacementPlan(student);
+      return;
+    }
+
+    const progressReview = event.target.closest("[data-profile-progress-review]");
+    if (progressReview) {
+      void openProgressReview(getStudentFromState(getState(), currentProfileStudentKey) || student, progressReview);
+      return;
+    }
+
     if (event.target.closest("[data-profile-report]")) {
       openAiReportModal(student);
       return;
@@ -1388,13 +1551,25 @@ function bindProfileEvents(student) {
 
   [routeContainer, routePreviewContainer].filter(Boolean).forEach((container) => {
     container.addEventListener("click", async (event) => {
+      const removeObjective = event.target.closest("[data-route-remove-objective], [data-route-reset-objectives]");
+      if (removeObjective) {
+        const goalId = removeObjective.hasAttribute("data-route-reset-objectives") ? null : removeObjective.getAttribute("data-route-remove-objective");
+        await removeAdditionalLearningGoals(student, goalId);
+        return;
+      }
+      const addObjective = event.target.closest("[data-route-add-objective]");
+      if (addObjective) {
+        const component = addObjective.closest("[data-route-focus-controls]")?.querySelector("[data-route-additional-component]")?.value;
+        await addAdditionalLearningGoal(student, component);
+        return;
+      }
       const undoButton = event.target.closest("[data-route-goal-undo]");
       if (!undoButton) return;
 
       const goalId = undoButton.getAttribute("data-route-goal-undo");
       if (!goalId) return;
 
-      await undoLearningGoal(student, goalId);
+      await changeLearningGoal(student, goalId, false, undoButton);
     });
   });
 
@@ -1406,7 +1581,7 @@ function bindProfileEvents(student) {
       const goalId = checkbox.getAttribute("data-route-goal-check");
       if (!goalId || !checkbox.checked) return;
 
-      await completeLearningGoal(student, goalId);
+      await changeLearningGoal(student, goalId, true, checkbox);
     });
   });
 }
@@ -1423,6 +1598,7 @@ function bindMissingStateEvents() {
 }
 
 function renderReactiveBlocks(state, config, preferredStudentRef = null) {
+  viewRoot?.querySelector("#profile-process-gallery")?.dispatchEvent(new Event("process-history-loaded"));
   const student = getStudentFromState(
     state,
     preferredStudentRef || currentProfileStudentKey
@@ -2251,6 +2427,79 @@ function renderCurrentRoutePreview(student) {
   `;
 }
 
+let additionalObjectiveSaving = false;
+
+async function addAdditionalLearningGoal(student, componentId) {
+  if (additionalObjectiveSaving) return;
+  const access = resolveUserAccess(getState()?.auth?.user);
+  if (!access.canUpdateRouteProgress) return;
+  const studentId = getStudentIdentity(student);
+  const currentRoute = buildDefaultRouteState(student, getStudentRoute(studentId));
+  if (!isMapManagedRoute(currentRoute) || currentRoute.progressIdentityReady !== true) {
+    setAppError("Recarga la ruta y confirma la identidad antes de agregar objetivos.");
+    return;
+  }
+  const next = getMapPianoProgress(currentRoute).components.find(component => component.id === componentId)?.nextAdditionalGoalId;
+  if (!next) return;
+  const identity = getMapPianoProgressIdentity(student);
+  if (!identity.ok) { setAppError(identity.message); return; }
+  const processKey = currentProfileProcessKey;
+  clearAppError();
+  additionalObjectiveSaving = true;
+  viewRoot?.querySelectorAll("[data-route-add-objective]").forEach(button => {
+    button.disabled = true;
+    button.textContent = "Guardando objetivo…";
+  });
+  try {
+    const saved = await addMapRouteObjective(identity.studentId, currentRoute, next, getRouteSaveOptions(student));
+    if (currentProfileProcessKey !== processKey || currentProfileStudentKey !== studentId) return;
+    const nextRoute = buildDefaultRouteState(student, { ...currentRoute, ...saved });
+    setStudentRoute(studentId, nextRoute);
+    setStudentGoals(studentId, buildStudentGoalsFromRoute(nextRoute, student));
+    showSuccess("Objetivo adicional guardado para este estudiante.");
+  } catch (error) {
+    setAppError(error?.message || "No se pudo guardar el objetivo adicional. Tus logros se conservan.");
+  } finally {
+    additionalObjectiveSaving = false;
+    viewRoot?.querySelectorAll("[data-route-add-objective]").forEach(button => {
+      button.disabled = false;
+      button.textContent = "+ Agregar objetivo";
+    });
+  }
+}
+
+async function removeAdditionalLearningGoals(student, goalId = null) {
+  if (additionalObjectiveSaving) return;
+  const access = resolveUserAccess(getState()?.auth?.user);
+  if (!access.canUpdateRouteProgress) return;
+  const studentId = getStudentIdentity(student);
+  const currentRoute = buildDefaultRouteState(student, getStudentRoute(studentId));
+  if (!isMapManagedRoute(currentRoute) || currentRoute.progressIdentityReady !== true) {
+    setAppError("Recarga la ruta y confirma la identidad antes de retirar objetivos.");
+    return;
+  }
+  const identity = getMapPianoProgressIdentity(student);
+  if (!identity.ok) { setAppError(identity.message); return; }
+  const processKey = currentProfileProcessKey;
+  clearAppError();
+  additionalObjectiveSaving = true;
+  const selector = "[data-route-add-objective], [data-route-remove-objective], [data-route-reset-objectives]";
+  viewRoot?.querySelectorAll(selector).forEach(button => { button.disabled = true; });
+  try {
+    const saved = await removeMapRouteObjectives(identity.studentId, currentRoute, goalId, getRouteSaveOptions(student));
+    if (currentProfileProcessKey !== processKey || currentProfileStudentKey !== studentId) return;
+    const nextRoute = buildDefaultRouteState(student, { ...currentRoute, ...saved });
+    setStudentRoute(studentId, nextRoute);
+    setStudentGoals(studentId, buildStudentGoalsFromRoute(nextRoute, student));
+    showSuccess(goalId === null ? "Volviste a los objetivos base. Tus logros se conservan." : "Objetivo adicional retirado. Tus logros se conservan.");
+  } catch (error) {
+    setAppError(error?.message || "No se pudo retirar el objetivo adicional. Tus logros se conservan.");
+  } finally {
+    additionalObjectiveSaving = false;
+    viewRoot?.querySelectorAll(selector).forEach(button => { button.disabled = false; });
+  }
+}
+
 function getMapPianoCurrentExperience(route = {}) {
   if (route?.currentExperienceData && typeof route.currentExperienceData === "object") {
     return route.currentExperienceData;
@@ -2262,7 +2511,7 @@ function getMapPianoCurrentExperience(route = {}) {
 }
 
 function getMapPianoProgress(route = {}) {
-  return deriveMapPianoRouteProgress(route, route?.completedGoalIds || []);
+  return deriveMapGoalFocus(route, route?.completedGoalIds || []);
 }
 
 function renderMapPianoUnavailable(route = {}, { compact = false } = {}) {
@@ -2315,7 +2564,12 @@ function renderMapPianoGoalControl(goal = {}, route = {}, canUpdate = false) {
   const activeIds = new Set(route?.activeGoalIds || []);
   const completed = completedIds.has(goal.id);
   const active = activeIds.has(goal.id);
-  const achievement = firstNonEmpty(goal.achievement, goal.description);
+  const description = firstNonEmpty(goal.description, goal.achievement);
+  const descriptionControl = description ? `
+    <details class="route-goal-description">
+      <summary><span class="route-goal-description__show">Ver descripción</span><span class="route-goal-description__hide">Ocultar descripción</span></summary>
+      <p class="route-goal-check__text">${escapeHtml(description)}</p>
+    </details>` : "";
 
   if (completed) {
     return `
@@ -2338,7 +2592,8 @@ function renderMapPianoGoalControl(goal = {}, route = {}, canUpdate = false) {
 
   if (active) {
     return `
-      <label class="route-goal-check">
+      <div class="route-goal-check route-goal-check--collapsible">
+      <label class="route-goal-check__selection">
         <input
           type="checkbox"
           data-route-goal-check="${escapeHtml(goal.id)}"
@@ -2346,13 +2601,14 @@ function renderMapPianoGoalControl(goal = {}, route = {}, canUpdate = false) {
         />
         <span class="route-goal-check__body">
           <span class="route-goal-check__title">${escapeHtml(goal.title)}</span>
-          ${achievement ? `<span class="route-goal-check__text">${escapeHtml(achievement)}</span>` : ""}
           <span class="route-goal-check__meta">${escapeHtml(
             [goal.componentLabel, goal.category, goal.experienceLabel || (goal.experience ? `Experiencia ${goal.experience}` : "")].filter(Boolean).join(" · ") ||
               "Meta de la experiencia"
           )}</span>
         </span>
       </label>
+      ${descriptionControl}
+      </div>
     `;
   }
 
@@ -2360,7 +2616,7 @@ function renderMapPianoGoalControl(goal = {}, route = {}, canUpdate = false) {
     <div class="route-focus-item">
       <span class="route-focus-item__component">Meta de una experiencia posterior</span>
       <strong class="route-focus-item__title">${escapeHtml(goal.title)}</strong>
-      ${achievement ? `<span class="route-overview__text">${escapeHtml(achievement)}</span>` : ""}
+      ${descriptionControl}
     </div>
   `;
 }
@@ -2387,7 +2643,21 @@ function renderMapComponentGoals(route = {}, canUpdate = false) {
   const progress = getMapPianoProgress(route);
   const goals = (route.experiences || []).flatMap((experience) => experience.skills || []);
   return `
-    <p class="route-overview__text">Técnica, teoría y repertorio avanzan por separado. Cada experiencia se completa al lograr todos sus objetivos.</p>
+    <p class="route-overview__text">Técnica, teoría y repertorio avanzan por separado. Cada experiencia se completa al lograr todos sus objetivos. La base es un objetivo pendiente por componente; puedes agregar más para este estudiante.</p>
+    ${canUpdate && progress.components.some(component => component.nextAdditionalGoalId) ? `
+      <div class="route-focus-controls" data-route-focus-controls>
+        <label>Componente del objetivo adicional
+          <select data-route-additional-component aria-label="Componente del objetivo adicional">
+            ${progress.components.filter(component => component.nextAdditionalGoalId).map(component => {
+              const next = goals.find(goal => goal.id === component.nextAdditionalGoalId);
+              return `<option value="${escapeHtml(component.id)}">${escapeHtml(component.label)} · ${escapeHtml(next?.title || "Siguiente objetivo")}</option>`;
+            }).join("")}
+          </select>
+        </label>
+        <button type="button" class="btn btn--ghost btn--sm" data-route-add-objective>+ Agregar objetivo</button>
+        <p class="route-overview__text">Se guarda solo para este estudiante y permanece hasta lograrlo. No cambia sus logros.</p>
+      </div>` : ""}
+    ${canUpdate && progress.components.some(component => component.additionalGoalIds?.length) ? '<button type="button" class="btn btn--ghost btn--sm" data-route-reset-objectives>Volver a los 3 objetivos base</button>' : ''}
     <div class="route-history-grid">
       ${progress.components.map((component) => {
         const active = new Set(component.activeGoalIds);
@@ -2395,7 +2665,7 @@ function renderMapComponentGoals(route = {}, canUpdate = false) {
           <p class="route-history-card__title">${escapeHtml(component.label)} · ${escapeHtml(component.isComplete ? "Completado" : `Experiencia ${component.currentExperienceOrder}`)}</p>
           <p class="route-overview__text">${component.completed}/${component.total} objetivos logrados</p>
           <div class="route-section-list">
-            ${goals.filter((goal) => active.has(goal.id)).sort(compareRouteGoals).map((goal) => renderMapPianoGoalControl(goal, route, canUpdate)).join("")}
+            ${goals.filter((goal) => active.has(goal.id)).sort(compareRouteGoals).map((goal) => `${component.additionalGoalIds?.includes(goal.id) ? `<p class="route-overview__kicker">Objetivo adicional</p>${canUpdate ? `<button type="button" class="btn btn--ghost btn--sm" data-route-remove-objective="${escapeHtml(goal.id)}" aria-label="Quitar objetivo adicional: ${escapeHtml(goal.title)}">Quitar</button>` : ''}` : ''}${renderMapPianoGoalControl(goal, { ...route, activeGoalIds: progress.activeGoalIds }, canUpdate)}`).join("")}
           </div>
         </article>`;
       }).join("")}
@@ -2495,6 +2765,206 @@ function renderMapPianoRoutePreview(route = {}, access = {}) {
   `;
 }
 
+async function openProgressReview(student, trigger) {
+  if (!isAdminUser(getState()?.auth?.user) || document.querySelector("[data-progress-review]")) return;
+  const studentId = getStudentIdentity(student);
+  const processKey = currentProfileProcessKey;
+  const isCurrent = () => viewRoot && currentProfileStudentKey === studentId &&
+    currentProfileProcessKey === processKey && isAdminUser(getState()?.auth?.user);
+  const storedRoute = getStudentRoute(studentId);
+  const routeSnapshot = JSON.stringify(storedRoute);
+  const route = buildDefaultRouteState(student, storedRoute);
+  const preset = resolveRoutePreset(student, route);
+  const goals = (preset?.goals || []).filter(goal => !route.completedGoalIds?.includes(goal.id));
+  if (!storedRoute?.processKey || route.mapUnavailable || (isMapManagedRoute(route) && !route.progressIdentityReady)) {
+    setAppError("Espera a que cargue la ruta y confirma la identidad del estudiante antes del análisis.");
+    return;
+  }
+  if (!goals.length) {
+    setAppError("La ruta seleccionada no tiene objetivos pendientes.");
+    return;
+  }
+
+  const dialog = document.createElement("dialog");
+  dialog.className = "text-bitacoras-modal progress-review-modal";
+  dialog.setAttribute("data-progress-review", "");
+  dialog.setAttribute("aria-labelledby", "progress-review-title");
+  dialog.innerHTML = `
+    <header class="text-bitacoras-modal__header">
+      <div>
+        <h2 id="progress-review-title">Analizar avance con IA</h2>
+        <p>${escapeHtml(getStudentName(student))} · ${escapeHtml(getActiveProcessContext(student)?.label || route.routeName || preset.routeName)}</p>
+      </div>
+      <button type="button" class="btn btn--ghost" data-close>Cerrar</button>
+    </header>
+    <p role="status" aria-live="polite" data-status>Consultando el historial de este proceso…</p>
+    <div data-results></div>
+    <button type="button" class="btn btn--primary" data-apply hidden disabled>Marcar objetivos seleccionados</button>`;
+  document.body.appendChild(dialog);
+  const close = dialog.querySelector("[data-close]");
+  const status = dialog.querySelector("[data-status]");
+  const results = dialog.querySelector("[data-results]");
+  const apply = dialog.querySelector("[data-apply]");
+  let saving = false;
+  dialog.addEventListener("close", () => {
+    dialog.remove();
+    if (trigger.isConnected) trigger.focus();
+  });
+  dialog.addEventListener("cancel", (event) => { if (saving) event.preventDefault(); });
+  close.onclick = () => dialog.close();
+  dialog.showModal();
+
+  try {
+    const linkedIds = getStudentLinkedIds(student);
+    const process = getActiveProcessContext(student);
+    const items = normalizeBitacorasResponse(await getBitacorasByStudentIds(linkedIds, { fromServer: true }));
+    const sources = sortBitacorasByDate(items).filter(item => bitacoraMatchesProfileActiveProcess(item, {
+      studentIds: linkedIds,
+      processKey,
+      processDetails: [process?.detalle, process?.label, process?.arte].map(normalizeText).filter(Boolean),
+      normalize: normalizeText,
+    })).map(item => ({
+      date: formatDisplayDate(item.fechaClase || item.createdAt) || "Fecha sin registrar",
+      title: toStringSafe(item.titulo),
+      text: buildProgressEvidence(item, student),
+    })).filter(source => source.text);
+    if (!dialog.open || !isCurrent()) return;
+    if (!sources.length) {
+      status.textContent = "Este proceso todavía no tiene bitácoras con contenido para analizar.";
+      return;
+    }
+    status.textContent = `Analizando ${sources.length} bitácoras del proceso…`;
+    const result = await callFunction("reviewStudentProgress", {
+      goals: goals.map(goal => [goal.title, goal.description, goal.achievement, goal.component, `Experiencia ${goal.experience}`].filter(Boolean).join(" · ")),
+      focus: goals.flatMap((goal, index) => (route.activeGoalIds?.length
+        ? route.activeGoalIds.includes(goal.id)
+        : goal.experience === route.currentExperience) ? [index] : []).slice(0, 12),
+      sources: sources.map(source => `${source.date}\n${source.text}`),
+    }, { timeout: 175000 });
+    if (!dialog.open || !isCurrent()) return;
+
+    const suggestions = (result.suggestions || []).filter(item => goals[item.goal] && sources[item.source]);
+    const pending = (result.pending || []).filter(item => goals[item.goal]);
+    const labels = {
+      sin_registro: "Sin registro en el historial",
+      una_clase: "Documentado en una sola clase",
+      en_practica: "En práctica",
+      parcial: "Logro parcial",
+    };
+    const renderEvidence = ({ source, quote }) => {
+      const record = sources[source];
+      return record ? `<blockquote>${escapeHtml(quote)} <cite>· ${escapeHtml(record.date)} · ${escapeHtml(record.title)}</cite></blockquote>` : "";
+    };
+    status.textContent = `Se analizaron ${sources.length} bitácoras del proceso. ${suggestions.length
+      ? "Revisa las citas y elige qué objetivos marcar."
+      : "El historial no acredita objetivos pendientes como logrados."}`;
+    results.innerHTML = `
+      <p><strong>Experiencia registrada</strong> · ${escapeHtml(route.stage)}</p>
+      ${result.overview ? `<h3>Qué se ha trabajado</h3><p>${escapeHtml(result.overview)}</p>` : ""}
+      ${pending.length ? `<h3>Por qué siguen pendientes</h3>
+        ${pending.map(item => `<article class="route-history-card">
+          <strong>${escapeHtml(goals[item.goal].title)}</strong>
+          <p>${escapeHtml(labels[item.status] || "Pendiente de verificar")}</p>
+          <p>${escapeHtml(item.reason)}</p>
+          ${(item.evidence || []).map(renderEvidence).join("")}
+        </article>`).join("")}` : ""}
+      ${suggestions.length ? `<h3>Objetivos sugeridos como logrados</h3>
+        <p><strong>Experiencia con toda la propuesta</strong> · <span data-projection></span></p>
+        <p><strong>Experiencia con tu selección</strong> · <span data-selection></span></p>
+        ${suggestions.map((item, index) => {
+          const goal = goals[item.goal];
+          return `<article class="route-history-card">
+            <label><input type="checkbox" data-review-goal="${index}"> <strong>${escapeHtml(goal.title)}</strong></label>
+            <p>Experiencia ${escapeHtml(String(goal.experience))}</p>
+            ${item.assessment === "equivalente" ? "<p><strong>Evidencia equivalente</strong> · La habilidad se observó en otra actividad.</p>" : ""}
+            ${renderEvidence(item)}
+            <p>${escapeHtml(item.reason)}</p>
+          </article>`;
+        }).join("")}` : ""}`;
+    if (!suggestions.length) return;
+    const checks = [...results.querySelectorAll("[data-review-goal]")];
+    const goalFor = input => goals[suggestions[Number(input.dataset.reviewGoal)].goal];
+    const project = selection => buildDefaultRouteState(student, {
+      ...route,
+      completedGoalIds: [...new Set([...(route.completedGoalIds || []), ...selection.map(input => goalFor(input).id)])],
+    }).stage;
+    results.querySelector("[data-projection]").textContent = project(checks);
+    const refreshSelection = () => {
+      const selection = checks.filter(input => input.checked);
+      results.querySelector("[data-selection]").textContent = project(selection);
+      apply.disabled = !selection.length;
+    };
+    results.addEventListener("change", refreshSelection);
+    refreshSelection();
+    apply.hidden = false;
+
+    apply.onclick = async () => {
+      const context = `${studentId}:${processKey}`;
+      if (!isCurrent() || JSON.stringify(getStudentRoute(studentId)) !== routeSnapshot || pendingGoalChanges.has(context)) {
+        status.textContent = "La ruta cambió. Cierra el análisis y vuelve a generarlo con el avance actualizado.";
+        apply.disabled = true;
+        return;
+      }
+      const selection = checks.filter(input => input.checked);
+      pendingGoalChanges.add(context);
+      saving = true;
+      apply.disabled = close.disabled = true;
+      checks.forEach(input => { input.disabled = true; });
+      status.textContent = "Guardando objetivos seleccionados…";
+      let updated = route;
+      let savedCount = 0;
+      try {
+        for (const input of selection) {
+          if (!isCurrent()) throw new Error("Cambió el proceso activo.");
+          const goal = goalFor(input);
+          const entry = {
+            goalId: goal.id, title: goal.title, component: goal.component,
+            experience: goal.experience, completedAt: new Date().toISOString(),
+          };
+          updated = await persistLearningRouteProgress(student, updated, { goalId: goal.id, completed: true, entry });
+          savedCount += 1;
+        }
+        status.textContent = `Objetivos guardados: ${savedCount}. Experiencia actual: ${updated.stage}.`;
+      } catch (error) {
+        status.textContent = `Se guardaron ${savedCount} de ${selection.length} objetivos. ${error.message || "Vuelve a abrir el análisis para continuar."}`;
+      } finally {
+        if (savedCount && isCurrent()) {
+          routeLoadVersion += 1;
+          setStudentRoute(studentId, updated);
+          setStudentGoals(studentId, buildStudentGoalsFromRoute(updated, student));
+        }
+        pendingGoalChanges.delete(context);
+        saving = false;
+        close.disabled = false;
+        apply.hidden = true;
+      }
+    };
+  } catch (error) {
+    status.textContent = error.message || "No se pudo analizar el historial. Intenta de nuevo.";
+  }
+}
+
+function buildProgressEvidence(item, student) {
+  const content = toStringSafe(item.contenido || item.content);
+  const grouped = isGroupBitacora(item);
+  const aliases = getStudentLinkedIds(student);
+  const override = getCurrentStudentOverride(item, student) ||
+    aliases.map(id => item.studentOverrides?.[id]).find(Boolean);
+  const individual = [
+    override?.tareas,
+    ...["componenteCorporal", "componenteTecnico", "componenteTeorico", "componenteObras"]
+      .flatMap(key => normalizeTags(override?.[key])),
+  ].filter(Boolean).join("\n");
+  if (!content && !individual) return "";
+  return [
+    grouped ? "Registro grupal (contexto compartido)" : "Registro individual",
+    content,
+    individual ? `Anotaciones específicas del estudiante\n${individual}` : "",
+  ].filter(Boolean).join("\n").replace(/\b[^\s@]+@[^\s@]+\.[^\s@]+\b/g, "[correo omitido]")
+    .replace(/(?:\d[ .()+-]*){9,}/g, "[número omitido]");
+}
+
+
 function renderQuickActions(access = {}, student = {}) {
   const mapManagedPiano = isActiveMapPianoStudent(student);
   return `
@@ -2506,9 +2976,13 @@ function renderQuickActions(access = {}, student = {}) {
         access.role === CONFIG.roles.admin
           ? `<button type="button" class="btn btn--ghost" data-profile-report>
               Informe con IA (PDF)
-            </button>`
+            </button>
+            <button type="button" class="btn btn--primary" data-profile-progress-review>Analizar avance con IA</button>`
           : ""
       }
+      ${access.canEditBitacoras
+        ? '<button type="button" class="btn btn--ghost" data-profile-replacement>Preparar clase de reemplazo</button>'
+        : ""}
       <button type="button" class="btn btn--ghost" data-profile-panel-target="bitacoras">
         Ver todas las bitácoras
       </button>
@@ -2590,6 +3064,17 @@ function buildAiReportBitacoraBlock(item, student) {
     });
   }
 
+  const metadata = item.metadata || {};
+  const linkedIds = [...new Set([getStudentIdentity(student), ...getStudentLinkedIds(student)].filter(Boolean))];
+  const diagnosis = linkedIds.map(id => metadata.initialDiagnoses?.[id] || diagnosisForStudent(metadata.initialDiagnosis, id)).find(Boolean);
+  if (diagnosis) {
+    lines.push("#### Diagnóstico inicial del estudiante");
+    DIAGNOSIS_FIELDS.forEach(([key, label]) => {
+      const value = toStringSafe(diagnosis[key]);
+      if (value) lines.push(`- **${label}:** ${value}`);
+    });
+  }
+
   return lines.filter(Boolean).join("\n");
 }
 
@@ -2610,6 +3095,18 @@ const AI_REPORT_TONES = Object.freeze({
 // forModel: true omite la instrucción para la IA (en el servidor la pone la
 // Cloud Function) y deja solo los datos del expediente.
 function buildStudentAiReport(student, range = {}, tone = "tecnico", { forModel = false } = {}) {
+  if (range?.firstClass) {
+    const process = range.process || getActiveProcessContext(student);
+    const first = getFirstBitacora(getBitacorasFromState(student, { processKey: process?.processKey }));
+    if (!first) throw new Error("Registra una bitácora para generar el informe de primera clase.");
+    return [
+      `# Informe de primera clase — ${getStudentName(student)}`,
+      `- **Estudiante:** ${getStudentName(student)}`,
+      `- **Proceso:** ${firstNonEmpty(process?.label, process?.detalle, student.instrumento, student.area, "Sin registrar")}`,
+      "",
+      buildAiReportBitacoraBlock(first, student),
+    ].join("\n");
+  }
   const studentId = getStudentIdentity(student);
   const bitacoras = getBitacorasFromState(student);
   // Rango opcional (inclusivo). Vacío = todo el tiempo.
@@ -2705,6 +3202,110 @@ function buildStudentAiReport(student, range = {}, tone = "tecnico", { forModel 
   return parts.filter(Boolean).join("\n");
 }
 
+async function buildReplacementDossier(student, range = {}, tone = "tecnico", { forModel = false, process = null } = {}) {
+  const studentId = getStudentIdentity(student);
+  const bitacoras = getBitacorasFromState(student, process ? { processKey: process.processKey } : { scope: "all" });
+  // Rango opcional (inclusivo). Vacío = todo el tiempo.
+  const fromTs = range?.from ? getTimestamp(range.from) : null;
+  const toTs = range?.to ? getTimestamp(range.to) + 24 * 60 * 60 * 1000 - 1 : null;
+  const rangeLabel = toStringSafe(range?.label);
+  const filteredBitacoras = bitacoras.filter((item) => {
+    if (fromTs === null && toTs === null) return true;
+    const ts = getTimestamp(item.fechaClase || item.createdAt);
+    if (!ts) return false;
+    if (fromTs !== null && ts < fromTs) return false;
+    if (toTs !== null && ts > toTs) return false;
+    return true;
+  });
+  const sortedBitacoras = [...filteredBitacoras].sort(
+    (a, b) =>
+      getTimestamp(a.fechaClase || a.createdAt) -
+      getTimestamp(b.fechaClase || b.createdAt)
+  );
+  const repertoire = getStudentRepertoireItems(student, process?.processKey);
+  const processLabel = process?.label || process?.detalle || process?.arte || "";
+  const activeRoute = getStudentRoute(studentId);
+  const route = !process ? null : activeRoute?.processKey === process.processKey ? activeRoute
+    : await getStudentRouteRecord(studentId, { processKey: process.processKey }).catch(() => null);
+  const preset = route?.processKey === process?.processKey && route
+    ? (process.processKey === currentProfileProcessKey ? resolveRoutePreset(student, route) : {
+        routeName: route.routeName, goals: normalizeManualRouteGoals(route.customGoals),
+      })
+    : null;
+  const completedIds = new Set(
+    Array.isArray(route?.completedGoalIds) ? route.completedGoalIds : []
+  );
+  const completedGoals = (preset?.goals || []).filter((goal) =>
+    completedIds.has(goal.id)
+  );
+  const pendingGoals = (preset?.goals || []).filter(
+    (goal) => !completedIds.has(goal.id)
+  );
+  const totalGoals = preset?.goals?.length || 0;
+  const firstBitacora = getFirstBitacora(sortedBitacoras);
+  const generatedAt = formatDisplayDate(getTodayDate()) || getTodayDate();
+
+  const periodDescription = rangeLabel
+    ? ` correspondiente a: ${rangeLabel}`
+    : " de todo su proceso";
+  const toneConfig = AI_REPORT_TONES[tone] || AI_REPORT_TONES.tecnico;
+
+  const parts = [
+    `# Informe de proceso musical — ${getStudentName(student)}`,
+    "",
+    forModel ? "" : `> **Instrucción para la IA:** Con la información de este documento, redacta un informe pedagógico claro y bien escrito sobre el proceso musical del estudiante${periodDescription}. Resume qué se ha trabajado clase a clase (sin listar cada clase una por una), destaca los avances y logros, el repertorio trabajado, y sugiere posibles siguientes pasos. ${toneConfig.instruction}`,
+    "",
+    buildAiReportSection("Datos generales", [
+      `- **Nombre:** ${getStudentName(student)}`,
+      rangeLabel ? `- **Período del informe:** ${rangeLabel}` : "- **Período del informe:** Todo el proceso",
+      student.edad || student.age ? `- **Edad:** ${getReadableValue(student.edad || student.age)}` : "",
+      `- **Área / instrumento:** ${getReadableValue(process ? process.detalle || process.arte : student.area || student.instrumento || student.programa, "Sin registrar")}`,
+      `- **Modalidad:** ${getReadableValue(process ? process.modalidad : student.modalidad, "Sin registrar")}`,
+      `- **Estado:** ${getReadableValue(student.estado, "Sin registrar")}`,
+      `- **Docente asignado:** ${getReadableValue(process ? process.docente : student.docente || student.teacher, "Sin registrar")}`,
+      `- **Alcance:** ${processLabel || "Todos los procesos"}`,
+      !process ? `- **Procesos:** ${getReadableValue(getStudentProcessesSummary(student), "Sin registrar")}` : "",
+      toStringSafe(student.interesesMusicales || student.intereses)
+        ? `- **Intereses musicales:** ${toStringSafe(student.interesesMusicales || student.intereses)}`
+        : "",
+      firstBitacora
+        ? `- **Primera clase registrada:** ${formatDisplayDate(firstBitacora.fechaClase || firstBitacora.createdAt)}`
+        : "",
+      `- **Total de bitácoras:** ${sortedBitacoras.length}`,
+      `- **Informe generado el:** ${generatedAt}`,
+    ]),
+    buildAiReportSection("Repertorio del proceso", [
+      repertoire.length
+        ? formatRepertoireForAiReport(repertoire)
+        : "- Aún no hay repertorio registrado.",
+    ]),
+    buildAiReportSection("Ruta de aprendizaje", [
+      preset?.routeName ? `- **Ruta:** ${preset.routeName}` : "",
+      totalGoals
+        ? `- **Avance:** ${completedGoals.length}/${totalGoals} objetivos (${Math.round((completedGoals.length / totalGoals) * 100)}%)`
+        : "",
+      completedGoals.length
+        ? `\n### Objetivos completados\n${completedGoals.map((goal) => `- ${goal.title}`).join("\n")}`
+        : "",
+      pendingGoals.length && pendingGoals.length <= 40
+        ? `\n### Objetivos pendientes\n${pendingGoals.map((goal) => `- ${goal.title}`).join("\n")}`
+        : "",
+    ]),
+    buildAiReportSection(
+      `Bitácoras de clase (${sortedBitacoras.length})`,
+      sortedBitacoras.length
+        ? sortedBitacoras.map((item) => buildAiReportBitacoraBlock(item, student) + "\n")
+        : [
+            rangeLabel
+              ? "No hay bitácoras registradas en el período seleccionado."
+              : "No hay bitácoras registradas.",
+          ]
+    ),
+  ];
+
+  return parts.filter(Boolean).join("\n");
+}
+
 function slugifyForFilename(value = "", fallback = "estudiante") {
   return (
     toStringSafe(value)
@@ -2755,7 +3356,7 @@ const AI_REPORT_ERRORS = Object.freeze({
 // La IA (Gemini, vía Cloud Function) redacta el informe y se descarga en PDF.
 async function generateStudentAiReportPdf(student, range = {}, tone = "tecnico") {
   const dossier = buildStudentAiReport(student, range, tone, { forModel: true });
-  const result = await callFunction("generateStudentReport", {
+  const result = await callFunction(range.firstClass ? "generateFirstClassReport" : "generateStudentReport", {
     studentId: getStudentIdentity(student),
     dossier,
     tone,
@@ -2763,6 +3364,7 @@ async function generateStudentAiReportPdf(student, range = {}, tone = "tecnico")
   });
   await downloadAiReportPdf({
     markdown: result?.markdown || "",
+    reportTitle: range.firstClass ? "Informe de primera clase" : undefined,
     studentName: getStudentName(student),
     periodLabel: toStringSafe(range?.label),
     fileName: getAiReportFileName(student, range, tone),
@@ -2833,6 +3435,77 @@ function resolveAiReportRange(preset, customFrom = "", customTo = "") {
   return {}; // Todo el tiempo
 }
 
+function openReplacementPlan(student) {
+  if (!resolveUserAccess(getState()?.auth?.user).canEditBitacoras) return;
+  const processes = normalizeStudentProcesses(student).filter(p => p.processKey);
+  const dialog = document.createElement("dialog");
+  dialog.className = "text-bitacoras-modal ai-report-modal";
+  dialog.innerHTML = `<form class="stack">
+    <h2>Preparar clase de reemplazo</h2>
+    <label class="field">Proceso<select class="field__input" name="process" required>
+      <option value="">Selecciona un proceso</option>
+      ${processes.map(p => `<option value="${escapeHtml(p.processKey)}"${p.processKey === currentProfileProcessKey ? " selected" : ""}>${escapeHtml(p.label || p.detalle || p.arte)}</option>`).join("")}
+    </select></label>
+    <label class="field">Fecha de la clase<input name="date" type="date" required></label>
+    <label class="field">Hora de inicio (Bogotá)<input name="time" type="time" required></label>
+    <label class="field">Duración en minutos<input class="field__input" name="minutes" type="number" min="15" max="180" value="45" required></label>
+    <label class="field">Indicaciones del titular (opcional)<textarea class="field__input" name="instructions" maxlength="1500"></textarea></label>
+    <p role="status"></p>
+    <label class="field" hidden>Planeación editable<textarea class="field__input" name="draft" rows="12"></textarea></label>
+    <div class="text-bitacoras-modal__actions">
+      <button class="btn btn--primary" type="submit">Generar planeación</button>
+      <button class="btn btn--ghost" type="button" data-copy hidden>Copiar para compartir</button>
+      <button class="btn btn--ghost" type="button" data-plan-pdf hidden>Descargar PDF</button>
+      <button class="btn btn--ghost" type="button" data-close>Cerrar</button>
+    </div></form>`;
+  document.body.append(dialog);
+  const form = dialog.querySelector("form");
+  const status = dialog.querySelector("[role=status]");
+  const draft = form.elements.draft;
+  const copy = dialog.querySelector("[data-copy]");
+  const pdf = dialog.querySelector("[data-plan-pdf]");
+  let plan;
+  pdf.onclick = async () => {
+    pdf.disabled = true;
+    try { await downloadReplacementPlanPdf({ ...plan, text: draft.value }); }
+    catch { status.textContent = "No se pudo descargar el PDF. Puedes copiar el texto."; }
+    finally { pdf.disabled = false; }
+  };
+  dialog.addEventListener("close", () => dialog.remove());
+  dialog.querySelector("[data-close]").onclick = () => dialog.close();
+  copy.onclick = async () => {
+    try { await navigator.clipboard.writeText(["Planeación de clase de reemplazo", plan.studentName + " · " + plan.process, plan.schedule, plan.minutes + " minutos", "", draft.value].join("\n")); status.textContent = "Planeación copiada."; }
+    catch { draft.select(); status.textContent = "Seleccionamos el texto para que puedas copiarlo."; }
+  };
+  form.onsubmit = async event => {
+    event.preventDefault();
+    const button = form.querySelector("[type=submit]");
+    if (button.disabled) return;
+    const process = processes.find(p => p.processKey === form.elements.process.value);
+    if (!process) return;
+    button.disabled = true;
+    status.textContent = "Preparando el borrador…";
+    try {
+      const schedule = "Clase: " + form.elements.date.value + " · " + form.elements.time.value + " (Bogotá)";
+      const minutes = Number(form.elements.minutes.value);
+      const range = resolveAiReportRange("last-3-months");
+      const dossier = await buildReplacementDossier(student, range, "tecnico", { process, forModel: true });
+      const result = await callFunction("generateStudentReport", {
+        operation: "replacement-plan", studentId: getStudentIdentity(student), dossier: schedule + "\n" + dossier,
+        minutes, instructions: form.elements.instructions.value,
+      });
+      draft.value = cleanReplacementPlan(result.markdown);
+      plan = { studentName: getStudentName(student), process: process.label || process.detalle || process.arte, minutes, schedule };
+      pdf.hidden = false;
+      draft.parentElement.hidden = false;
+      copy.hidden = false;
+      status.textContent = "Revisa la planeación antes de compartirla.";
+    } catch (error) { status.textContent = getAiReportErrorMessage(error); }
+    finally { button.disabled = false; }
+  };
+  dialog.showModal();
+}
+
 function openAiReportModal(student) {
   if (!isAdminUser(getState()?.auth?.user)) {
     setAppError("Solo un administrador puede generar el informe para IA.");
@@ -2845,7 +3518,8 @@ function openAiReportModal(student) {
   const modalRoot = document.createElement("div");
   modalRoot.className = "text-bitacoras-modal-root";
   modalRoot.setAttribute("data-ai-report-modal", "true");
-  modalRoot.innerHTML = renderAiReportModal();
+  const firstClassDefault = getBitacorasFromState(student).length === 1;
+  modalRoot.innerHTML = renderAiReportModal(firstClassDefault);
   document.body.appendChild(modalRoot);
 
   const close = () => modalRoot.remove();
@@ -2889,6 +3563,16 @@ function openAiReportModal(student) {
   };
 
   const getSelectedRange = () => {
+    if (getSelectedPreset() === "first-class") {
+      const process = getActiveProcessContext(student);
+      const first = getFirstBitacora(getBitacorasFromState(student, { processKey: process?.processKey }));
+      if (!first) {
+        setStatus("Este proceso todavía no tiene una bitácora de primera clase.", "warning");
+        return null;
+      }
+      const date = formatDisplayDate(first.fechaClase || first.createdAt);
+      return { firstClass: true, process, slug: "primera-clase", label: date ? `Primera clase · ${date}` : "Primera clase" };
+    }
     const range = resolveAiReportRange(getSelectedPreset(), fromInput?.value, toInput?.value);
     if (range === null) setStatus("Elige al menos una fecha para el período personalizado.", "warning");
     return range;
@@ -2929,8 +3613,9 @@ function openAiReportModal(student) {
   });
 }
 
-function renderAiReportModal() {
+function renderAiReportModal(firstClassDefault = false) {
   const periods = [
+    { value: "first-class", label: "Primera clase o clase de prueba", hint: "Diagnóstico, fortalezas observadas y proyección de las próximas clases." },
     { value: "all", label: "Todo el proceso", hint: "Desde la primera bitácora hasta hoy." },
     { value: "last-month", label: "Último mes", hint: "Las clases de los últimos 30 días." },
     { value: "last-3-months", label: "Últimos 3 meses", hint: "" },
@@ -2968,7 +3653,7 @@ function renderAiReportModal() {
           .map(
             (period, index) => `
               <label class="choice-pill ai-report-modal__period">
-                <input type="radio" name="ai-report-period" value="${period.value}"${index === 0 ? " checked" : ""} />
+                <input type="radio" name="ai-report-period" value="${period.value}"${index === (firstClassDefault ? 0 : 1) ? " checked" : ""} />
                 <span class="ai-report-modal__period-text">
                   <strong>${escapeHtml(period.label)}</strong>
                   ${period.hint ? `<small>${escapeHtml(period.hint)}</small>` : ""}
@@ -3034,17 +3719,8 @@ function getStudentRepertoire(student = {}) {
   return getStudentRepertoireItems(student).map((item) => item.nombre);
 }
 
-function getStudentRepertoireItems(student = {}) {
-  const source =
-    student.repertorioProceso ||
-    student.repertoireProgress ||
-    student.repertorioEscogido ||
-    student.repertoire ||
-    student.repertorio ||
-    student.proyectoFinal ||
-    [];
-
-  const items = Array.isArray(source) ? source : [source];
+function getStudentRepertoireItems(student = {}, processKey = "") {
+  const items = readRepertoireEntries(student);
   const byName = new Map();
 
   items.forEach((item) => {
@@ -3055,7 +3731,7 @@ function getStudentRepertoireItems(student = {}) {
     byName.set(key, normalizedItem);
   });
 
-  return [...byName.values()];
+  return [...byName.values()].filter(item => !processKey || item.processKey === processKey);
 }
 
 function normalizeRepertoireItem(item) {
@@ -3066,6 +3742,7 @@ function normalizeRepertoireItem(item) {
 
   return {
     nombre,
+    processKey: toStringSafe(item?.processKey || item?.process?.processKey),
     estado: normalizeRepertoireStatus(item?.estado || item?.status),
     prioridad: normalizeRepertoirePriority(item?.prioridad || item?.priority),
     notas: isPlainObject(item)
@@ -3098,17 +3775,170 @@ function normalizeRepertoirePriority(value) {
   return "media";
 }
 
+const REPERTOIRE_REFERENCES = {
+  "piano": [
+    [
+      "Estrellita",
+      "Toca una frase melódica con la mano derecha, con digitación cómoda y pulso estable."
+    ],
+    [
+      "Noche de paz",
+      "Toca una frase melódica con la mano izquierda, con digitación cómoda y sonido parejo."
+    ],
+    [
+      "Cumpleaños feliz (notas y acordes)",
+      "Acompaña una frase cantada con acordes sencillos y cambia de acorde a tiempo."
+    ],
+    [
+      "Imagine (John Lennon)",
+      "Sostiene un patrón de acompañamiento con la izquierda mientras la derecha toca una frase corta."
+    ],
+    [
+      "All of Me (John Legend)",
+      "Acompaña una estrofa con bajos en la izquierda y acordes en la derecha, sin perder el pulso."
+    ]
+  ],
+  "guitarra": [
+    [
+      "Seven Nation Army",
+      "Repite un riff de notas individuales con pulso estable y entradas precisas."
+    ],
+    [
+      "Californication",
+      "Toca un arpegio sencillo con notas claras y transiciones continuas."
+    ]
+  ],
+  "bajo": [
+    [
+      "Seven Nation Army",
+      "Repite un riff con pulso estable y entradas precisas."
+    ],
+    [
+      "Otherside",
+      "Sostiene una línea de bajo sencilla junto a una base de batería durante una sección."
+    ]
+  ],
+  "bateria": [
+    [
+      "Seven Nation Army",
+      "Mantiene un groove estable durante una sección completa."
+    ],
+    [
+      "Believer",
+      "Coordina acentos y vuelve al groove después de una transición breve."
+    ]
+  ],
+  "canto": [
+    [
+      "The Scientist",
+      "Mantiene la afinación en finales de frase sostenidos, en una tonalidad cómoda."
+    ],
+    [
+      "Dos oruguitas",
+      "Coordina respiraciones, claridad del texto y fraseo en una estrofa."
+    ]
+  ],
+  "violin": [
+    [
+      "Estrellita",
+      "Toca una frase afinada con arco estable."
+    ],
+    [
+      "Believer",
+      "Mantiene el pulso y distingue los acentos en un motivo breve."
+    ]
+  ],
+  "cello": [
+    [
+      "Arroz con leche",
+      "Toca una melodía breve con sonido parejo y continuidad."
+    ],
+    [
+      "Canon in D",
+      "Sostiene un patrón repetido mientras suena otra parte."
+    ]
+  ],
+  "ukelele": [
+    [
+      "Let It Be",
+      "Cambia acordes sin interrumpir el rasgueo."
+    ],
+    [
+      "La bamba",
+      "Sostiene el patrón de acompañamiento durante una sección."
+    ]
+  ],
+  "cuatro": [
+    [
+      "La bamba",
+      "Coordina cambios de acorde con el rasgueo sin detenerse."
+    ],
+    [
+      "Caballo viejo",
+      "Mantiene un patrón rítmico durante una estrofa."
+    ]
+  ],
+  "saxofon": [
+    [
+      "Cumpleaños feliz",
+      "Articula entradas limpias y sostiene el pulso en una frase."
+    ],
+    [
+      "Dos oruguitas",
+      "Mantiene el control del aire y la afinación al cerrar frases."
+    ]
+  ],
+  "viola": [
+    [
+      "Autumn Leaves",
+      "Toca un fragmento adaptado con afinación estable, cambios de cuerda controlados y pulso regular."
+    ]
+  ]
+};
+
+const repertoireProcessByStudent = new Map();
+
 function renderStudentRepertoireCard(student = {}, access = {}) {
   const canEdit = Boolean(access.canEditBitacoras || access.canManageSettings);
-  const items = getStudentRepertoireItems(student);
+  const processes = normalizeStudentProcesses(student);
+  const allItems = getStudentRepertoireItems(student);
+  const processKeys = new Set(processes.map(process => process.processKey));
+  const unassignedCount = allItems.filter(item => !processKeys.has(item.processKey)).length;
+  const storedFilter = repertoireProcessByStudent.get(getStudentIdentity(student));
+  const selected = storedFilter === "" || processKeys.has(storedFilter) ? storedFilter : "*";
+  const items = allItems.filter(item =>
+    selected === "*" || (selected ? item.processKey === selected : !processKeys.has(item.processKey))
+  );
+  const process = getActiveProcessContext(student);
+  const processText = normalizeText([process?.detalle, process?.label, process?.arte, process?.instrumento].filter(Boolean).join(" ") || student.instrumento);
+  const instrument = Object.keys(REPERTOIRE_REFERENCES).find(key =>
+    new RegExp(`\\b${key}\\b`).test(processText) ||
+    (key === "cello" && /violoncello|violonchelo/.test(processText)) ||
+    (key === "saxofon" && /saxo/.test(processText))
+  );
+  const references = REPERTOIRE_REFERENCES[instrument] || [];
   const options = normalizeTags(cachedCatalogs?.componenteObras || []);
 
   return `
     <div class="profile-repertoire" data-profile-save-scope="repertoire">
       <p class="field__hint">Obras que el estudiante quiere trabajar, está trabajando o ya logró.</p>
+      <label class="field"><span class="field__label">Proceso de las obras</span>
+        <select class="field__input" data-repertoire-process>
+          <option value="*" ${selected === "*" ? "selected" : ""}>Todas las obras (${allItems.length})</option>
+          <option value="" ${selected === "" ? "selected" : ""}>Sin proceso asignado${unassignedCount ? ` (${unassignedCount} ${unassignedCount === 1 ? "obra" : "obras"})` : ""}</option>
+          ${renderHistoryProcessOptions(processes, selected)}
+        </select>
+      </label>
+      ${selected !== "*" && items.length !== allItems.length ? `<p class="field__hint" role="status">Se muestran ${items.length} de ${allItems.length} obras. Elige «Todas las obras» para ver el repertorio completo.</p>` : ""}
+      ${references.length ? `<details class="collapsible-card">
+        <summary>Canciones de referencia del proceso</summary>
+        <p class="field__hint">Demuestra cada habilidad con la canción de referencia o con otra equivalente de dificultad comparable. Registra en la bitácora la obra elegida y lo que se observó.</p>
+        <ul>${references.map(([title, evidence]) => `<li><strong>${escapeHtml(title)}</strong> · ${escapeHtml(evidence)}</li>`).join("")}</ul>
+        <p class="field__hint">Un villancico también cuenta si permite demostrar la misma habilidad.</p>
+      </details>` : ""}
       <div class="profile-repertoire__board" data-repertoire-list>
         ${REPERTOIRE_STATUSES.map((status) =>
-          renderRepertoireColumn(status, items, canEdit)
+          renderRepertoireColumn(status, items, canEdit, processes)
         ).join("")}
       </div>
       ${
@@ -3165,7 +3995,7 @@ async function renderStudentWorkSuggestions(student) {
     </article>`).join("") : `<p class="field__hint">No hay sugerencias pendientes.</p>`}</div></article>`;
 }
 
-function renderRepertoireColumn(status, items = [], canEdit = false) {
+function renderRepertoireColumn(status, items = [], canEdit = false, processes = []) {
   const statusItems = items.filter((item) => item.estado === status.id);
   return `
     <section class="profile-repertoire-column" data-repertoire-column-status="${status.id}">
@@ -3176,7 +4006,7 @@ function renderRepertoireColumn(status, items = [], canEdit = false) {
       <div class="profile-repertoire-column__items">
         ${
           statusItems.length
-            ? statusItems.map((item) => renderRepertoireItemCard(item, canEdit)).join("")
+            ? statusItems.map((item) => renderRepertoireItemCard(item, canEdit, processes)).join("")
             : `<p class="field__hint">${escapeHtml(status.empty)}</p>`
         }
       </div>
@@ -3184,7 +4014,7 @@ function renderRepertoireColumn(status, items = [], canEdit = false) {
   `;
 }
 
-function renderRepertoireItemCard(item, canEdit = false) {
+function renderRepertoireItemCard(item, canEdit = false, processes = []) {
   const safeName = escapeHtml(item.nombre);
   const linkedName = renderRepertoireTextWithLinks(item.nombre);
   const priorityLabel =
@@ -3211,6 +4041,8 @@ function renderRepertoireItemCard(item, canEdit = false) {
                 <summary>Editar</summary>
                 <div class="profile-repertoire-item__controls">
                   <label class="field"><span class="field__label">Nombre de la canción</span><input class="field__input" data-repertoire-name="${safeName}" value="${safeName}" maxlength="300" /></label>
+                  <label class="field"><span class="field__label">Proceso</span><select class="field__input" data-repertoire-item-process><option value="">Sin proceso asignado</option>
+                  ${item.processKey && !processes.some(process => process.processKey === item.processKey) ? `<option value="${escapeHtml(item.processKey)}" selected>Proceso anterior</option>` : ""}${renderHistoryProcessOptions(processes, item.processKey)}</select></label>
                   <select class="field__input" data-repertoire-status="${safeName}" aria-label="Estado de ${safeName}">
                     ${REPERTOIRE_STATUSES.map(
                       (status) => `<option value="${status.id}" ${status.id === item.estado ? "selected" : ""}>${escapeHtml(status.label)}</option>`
@@ -3416,6 +4248,9 @@ async function addProfileRepertoireItem(student) {
     ...getStudentRepertoireItems(currentStudent),
     {
       nombre: value,
+      processKey: viewRoot?.querySelector("[data-repertoire-process]")?.value === "*"
+        ? getActiveProcessContext(currentStudent)?.processKey || ""
+        : toStringSafe(viewRoot?.querySelector("[data-repertoire-process]")?.value),
       estado: normalizeRepertoireStatus(statusSelect?.value || "quiere"),
       prioridad: "media",
       notas: "",
@@ -3463,6 +4298,7 @@ async function updateProfileRepertoireItem(student, value, overrides = {}) {
     return {
       ...item,
       nombre,
+      processKey: overrides.estado ? item.processKey : toStringSafe(card?.querySelector("[data-repertoire-item-process]")?.value ?? item.processKey),
       estado: normalizeRepertoireStatus(
         overrides.estado || card?.querySelector("[data-repertoire-status]")?.value || item.estado
       ),
@@ -3675,10 +4511,10 @@ function renderTeachingHistoryCard(item, student, processOptions = []) {
               <p class="teaching-history-section__label">Ajustes para este estudiante</p>
               <div class="teaching-history-card__sections">
                 ${renderHistorySection("Tareas / observaciones", currentOverride.tareas)}
-                ${renderHistoryListSection("Componente corporal", currentOverride.componenteCorporal)}
-                ${renderHistoryListSection("Componente técnico", currentOverride.componenteTecnico)}
-                ${renderHistoryListSection("Componente teórico", currentOverride.componenteTeorico)}
-                ${renderHistoryListSection("Componente de obras", currentOverride.componenteObras)}
+                ${renderHistoryListSection("Componente corporal", currentOverride.componenteCorporal, "componenteCorporal", currentOverride.activityResources)}
+                ${renderHistoryListSection("Componente técnico", currentOverride.componenteTecnico, "componenteTecnico", currentOverride.activityResources)}
+                ${renderHistoryListSection("Componente teórico", currentOverride.componenteTeorico, "componenteTeorico", currentOverride.activityResources)}
+                ${renderHistoryListSection("Componente de obras", currentOverride.componenteObras, "componenteObras", currentOverride.activityResources)}
                 ${renderHistoryListSection("Etiquetas individuales", overrideTags)}
               </div>
             </section>`
@@ -3693,10 +4529,11 @@ function renderTeachingHistoryCard(item, student, processOptions = []) {
 
       <div class="teaching-history-card__sections">
         ${renderHistorySection("Tareas / observaciones", structuredContent.tareas)}
-        ${renderHistoryListSection("Componente corporal", structuredContent.componenteCorporal)}
-        ${renderHistoryListSection("Componente técnico", structuredContent.componenteTecnico)}
-        ${renderHistoryListSection("Componente teórico", structuredContent.componenteTeorico)}
-        ${renderHistoryListSection("Componente de obras", structuredContent.componenteObras)}
+        ${renderProcessSamples(item.metadata?.processSamples, escapeHtml)}
+        ${renderHistoryListSection("Componente corporal", structuredContent.componenteCorporal, "componenteCorporal", item.metadata?.activityResources)}
+        ${renderHistoryListSection("Componente técnico", structuredContent.componenteTecnico, "componenteTecnico", item.metadata?.activityResources)}
+        ${renderHistoryListSection("Componente teórico", structuredContent.componenteTeorico, "componenteTeorico", item.metadata?.activityResources)}
+        ${renderHistoryListSection("Componente de obras", structuredContent.componenteObras, "componenteObras", item.metadata?.activityResources)}
         ${
           hasGeneralContent
             ? ""
@@ -3898,7 +4735,7 @@ async function ensureLearningRouteLoaded(student, options = {}) {
     currentProfileProcessKey || activeProcess?.processKey
   );
 
-  if (isMapPianoProcess(activeProcess) || isMapGuitarProcess(activeProcess) || isMapViolinProcess(activeProcess) || isMapBateriaProcess(activeProcess)) {
+  if (isMapPianoProcess(activeProcess) || isMapGuitarProcess(activeProcess) || isMapViolinProcess(activeProcess) || isMapBateriaProcess(activeProcess) || isMapUkeleleProcess(activeProcess) || isMapExploracionProcess(activeProcess)) {
     await ensureMapPianoLearningRouteLoaded(student, {
       forceReload,
       studentId,
@@ -3920,6 +4757,9 @@ async function ensureLearningRouteLoaded(student, options = {}) {
     return;
   }
 
+  const loadVersion = ++routeLoadVersion;
+  const isCurrentLoad = () => currentProfileStudentKey === studentId
+    && currentProfileProcessKey === activeProcessKey && routeLoadVersion === loadVersion;
   setProfileLoading(true);
 
   try {
@@ -3933,6 +4773,7 @@ async function ensureLearningRouteLoaded(student, options = {}) {
       persistedRoute || (currentMatchesActiveProcess ? currentRoute : {});
     const nextRoute = buildDefaultRouteState(student, baseRoute);
 
+    if (!isCurrentLoad()) return;
     setStudentRoute(studentId, nextRoute);
     setStudentGoals(studentId, buildStudentGoalsFromRoute(nextRoute, student));
 
@@ -3942,6 +4783,7 @@ async function ensureLearningRouteLoaded(student, options = {}) {
       setStudentGoals(studentId, buildStudentGoalsFromRoute(savedRoute, student));
     }
   } catch (error) {
+    if (!isCurrentLoad()) return;
     console.error("Error cargando la ruta de aprendizaje:", error);
 
     const fallbackRoute = buildDefaultRouteState(student, currentRoute);
@@ -3984,6 +4826,9 @@ async function ensureMapPianoLearningRouteLoaded(student, context = {}) {
     return;
   }
 
+  const loadVersion = ++routeLoadVersion;
+  const isCurrentLoad = () => currentProfileStudentKey === studentId
+    && currentProfileProcessKey === activeProcessKey && routeLoadVersion === loadVersion;
   setProfileLoading(true);
   const progressIdentity = getMapPianoProgressIdentity(student);
 
@@ -4018,9 +4863,11 @@ async function ensureMapPianoLearningRouteLoaded(student, context = {}) {
       progressIdentityMessage: progressIdentity.message,
     });
 
+    if (!isCurrentLoad()) return;
     setStudentRoute(studentId, nextRoute);
     setStudentGoals(studentId, buildStudentGoalsFromRoute(nextRoute, student));
   } catch (error) {
+    if (!isCurrentLoad()) return;
     console.error("Error cargando la ruta publicada de Piano:", error);
     const unavailableRoute = {
       managedByMap: true,
@@ -4083,10 +4930,10 @@ function getActiveProcessContext(student) {
 
 function isActiveMapPianoStudent(student) {
   const process = getActiveProcessContext(student);
-  return isMapPianoProcess(process) || isMapGuitarProcess(process) || isMapViolinProcess(process) || isMapBateriaProcess(process);
+  return isMapPianoProcess(process) || isMapGuitarProcess(process) || isMapViolinProcess(process) || isMapBateriaProcess(process) || isMapUkeleleProcess(process) || isMapExploracionProcess(process);
 }
 
-function isMapManagedRoute(route = {}) { return isMapPianoRoute(route) || isMapGuitarRoute(route) || isMapViolinRoute(route) || isMapBateriaRoute(route); }
+function isMapManagedRoute(route = {}) { return isMapPianoRoute(route) || isMapGuitarRoute(route) || isMapViolinRoute(route) || isMapBateriaRoute(route) || isMapUkeleleRoute(route) || isMapExploracionRoute(route); }
 function isActiveMapGuitarStudent(student) { return isMapGuitarProcess(getActiveProcessContext(student)); }
 function isActiveMapViolinStudent(student) { return isMapViolinProcess(getActiveProcessContext(student)); }
 function isActiveMapBateriaStudent(student) { return isMapBateriaProcess(getActiveProcessContext(student)); }
@@ -4096,6 +4943,8 @@ function getMapRouteConfig(student, route = {}) {
   const violin = templateId === MAP_VIOLIN_ROUTE_TEMPLATE_ID;
   const guitar = templateId === MAP_GUITAR_ROUTE_TEMPLATE_ID;
   if (bateria) return { label: "Batería", routeTemplateId: MAP_BATERIA_ROUTE_TEMPLATE_ID, progressEpoch: MAP_BATERIA_PROGRESS_EPOCH, getCurriculum: getPublishedBateriaCurriculum, getProgress: getMapBateriaProgressRecord, saveProgress: saveMapBateriaProgressRecord };
+  if (templateId === MAP_UKELELE_ROUTE_TEMPLATE_ID) return { label: "Ukelele", routeTemplateId: MAP_UKELELE_ROUTE_TEMPLATE_ID, progressEpoch: MAP_UKELELE_PROGRESS_EPOCH, getCurriculum: getPublishedUkeleleCurriculum, getProgress: getMapUkeleleProgressRecord, saveProgress: saveMapUkeleleProgressRecord };
+  if (templateId === MAP_EXPLORACION_ROUTE_TEMPLATE_ID) return { label: "Exploración en Música", routeTemplateId: MAP_EXPLORACION_ROUTE_TEMPLATE_ID, progressEpoch: MAP_EXPLORACION_PROGRESS_EPOCH, getCurriculum: getPublishedExploracionCurriculum, getProgress: getMapExploracionProgressRecord, saveProgress: saveMapExploracionProgressRecord };
   if (violin) return { label: "Violín", routeTemplateId: MAP_VIOLIN_ROUTE_TEMPLATE_ID, progressEpoch: MAP_VIOLIN_PROGRESS_EPOCH, getCurriculum: getPublishedViolinCurriculum, getProgress: getMapViolinProgressRecord, saveProgress: saveMapViolinProgressRecord };
   return guitar
     ? { label: "Guitarra", routeTemplateId: MAP_GUITAR_ROUTE_TEMPLATE_ID, progressEpoch: MAP_GUITAR_PROGRESS_EPOCH, getCurriculum: getPublishedGuitarCurriculum, getProgress: getMapGuitarProgressRecord, saveProgress: saveMapGuitarProgressRecord }
@@ -4104,7 +4953,7 @@ function getMapRouteConfig(student, route = {}) {
 
 function getRouteSaveOptions(student) {
   const activeProcess = getActiveProcessContext(student);
-  const mapManagedPiano = isMapPianoProcess(activeProcess) || isMapGuitarProcess(activeProcess) || isMapViolinProcess(activeProcess) || isMapBateriaProcess(activeProcess);
+  const mapManagedPiano = isMapPianoProcess(activeProcess) || isMapGuitarProcess(activeProcess) || isMapViolinProcess(activeProcess) || isMapBateriaProcess(activeProcess) || isMapUkeleleProcess(activeProcess) || isMapExploracionProcess(activeProcess);
   const mapConfig = getMapRouteConfig(student);
   const routeTemplateId = mapManagedPiano
     ? mapConfig.routeTemplateId
@@ -4139,7 +4988,8 @@ async function persistLearningRouteStructure(student, route) {
   return buildDefaultRouteState(student, savedRoute);
 }
 
-async function persistLearningRouteProgress(student, route) {
+async function persistLearningRouteProgress(student, route, goalChange) {
+  const options = { ...getRouteSaveOptions(student), goalChange };
   if (isMapManagedRoute(route) || isActiveMapPianoStudent(student)) {
     const mapConfig = getMapRouteConfig(student, route);
     if (!isMapManagedRoute(route) || route?.mapUnavailable === true ||
@@ -4152,11 +5002,21 @@ async function persistLearningRouteProgress(student, route) {
     if (!progressIdentity.ok) {
       throw new Error(progressIdentity.message);
     }
-    const savedProgress = await mapConfig.saveProgress(
-      progressIdentity.studentId,
-      route,
-      getRouteSaveOptions(student)
-    );
+    let savedProgress;
+    if (!goalChange || !progressIdentity.studentId.startsWith("stu_")) {
+      try {
+        savedProgress = await mapConfig.saveProgress(progressIdentity.studentId, route, options);
+      } catch (error) {
+        if (!goalChange || !String(error?.code || "").endsWith("permission-denied")) throw error;
+      }
+    }
+    if (!savedProgress) {
+      savedProgress = await callProcessTools("bitacoraProcessTools", {
+        operation: "route-goal", studentId: progressIdentity.studentId,
+        processKey: route.processKey, routeTemplateId: mapConfig.routeTemplateId,
+        goalId: goalChange.goalId, completed: goalChange.completed,
+      });
+    }
     return buildDefaultRouteState(student, {
       ...route,
       ...savedProgress,
@@ -4177,7 +5037,7 @@ async function persistLearningRouteProgress(student, route) {
   const savedRoute = await saveStudentRouteProgressRecord(
     studentId,
     route,
-    getRouteSaveOptions(student)
+    options
   );
   return buildDefaultRouteState(student, savedRoute);
 }
@@ -4271,7 +5131,7 @@ function buildGenericRoutePreset(artKey, artLabel) {
 function resolveRoutePreset(student, baseRoute = {}) {
   const activeProcess = getActiveProcessContext(student);
   const mapManagedPiano =
-    isMapManagedRoute(baseRoute) || isMapPianoProcess(activeProcess) || isMapGuitarProcess(activeProcess) || isMapViolinProcess(activeProcess) || isMapBateriaProcess(activeProcess);
+    isMapManagedRoute(baseRoute) || isMapPianoProcess(activeProcess) || isMapGuitarProcess(activeProcess) || isMapViolinProcess(activeProcess) || isMapBateriaProcess(activeProcess) || isMapUkeleleProcess(activeProcess) || isMapExploracionProcess(activeProcess);
   const customGoals = normalizeManualRouteGoals(baseRoute?.customGoals);
   if (customGoals.length && (!mapManagedPiano || isMapManagedRoute(baseRoute))) {
     return {
@@ -4363,7 +5223,7 @@ function buildDefaultRouteState(student, baseRoute = {}) {
       baseRoute.progressEpoch === selectedMap.progressEpoch) {
     return buildMapPianoRouteState(student, baseRoute, activeProcess);
   }
-  if (isMapPianoProcess(activeProcess) || isMapGuitarProcess(activeProcess) || isMapViolinProcess(activeProcess) || isMapBateriaProcess(activeProcess)) {
+  if (isMapPianoProcess(activeProcess) || isMapGuitarProcess(activeProcess) || isMapViolinProcess(activeProcess) || isMapBateriaProcess(activeProcess) || isMapUkeleleProcess(activeProcess) || isMapExploracionProcess(activeProcess)) {
     const mapConfig = getMapRouteConfig(student, baseRoute);
     return {
       ...(baseRoute && typeof baseRoute === "object" ? baseRoute : {}),
@@ -4512,7 +5372,7 @@ function buildMapPianoRouteState(student, baseRoute = {}, activeProcess = null) 
       completedAt: entry?.completedAt || null,
     }))
     .filter((entry) => entry.goalId && validGoalIds.has(entry.goalId));
-  const progress = deriveMapPianoRouteProgress(
+  const progress = deriveMapGoalFocus(
     { ...baseRoute, experiences },
     completedGoalIds
   );
@@ -4546,6 +5406,7 @@ function buildMapPianoRouteState(student, baseRoute = {}, activeProcess = null) 
     ),
     focusArea: mapConfig.label,
     completedGoalIds,
+    additionalGoalIds: progress.additionalGoalIds,
     history,
     currentExperience: progress.currentExperienceOrder,
     currentExperienceId: progress.currentExperienceId,
@@ -5295,21 +6156,19 @@ function renderCurrentRouteGoals(route = {}, preset = {}, components = [], permi
   const completedIds = new Set(
     Array.isArray(route.completedGoalIds) ? route.completedGoalIds : []
   );
-  const currentByComponent = components
-    .map((component) => {
-      const goals = (preset?.goals || GUITAR_ROUTE_PRESET)
-        .filter((goal) => goal.component === component.id)
-        .sort(compareRouteGoals);
-      const nextGoal = goals.find((goal) => !completedIds.has(goal.id)) || null;
-      const completed = goals.filter((goal) => completedIds.has(goal.id)).length;
-      return {
-        component,
-        nextGoal,
-        completed,
-        total: goals.length,
-      };
-    })
-    .filter((item) => item.total);
+  const currentByComponent = components.flatMap(component => {
+    const goals = (preset?.goals || GUITAR_ROUTE_PRESET)
+      .filter(goal => goal.component === component.id)
+      .sort(compareRouteGoals);
+    const bySection = preset?.id === "canto_ruta_v1" && component.id === "tecnico";
+    const groups = bySection ? groupGoalsBySection(goals) : [{ goals }];
+    return groups.filter(group => group.goals.length).map(group => ({
+      component: bySection ? { ...component, label: group.label || group.section || group.goals[0].section } : component,
+      nextGoal: group.goals.find(goal => !completedIds.has(goal.id)) || null,
+      completed: group.goals.filter(goal => completedIds.has(goal.id)).length,
+      total: group.goals.length,
+    }));
+  });
 
   return `
     ${renderWeeklyReview(route, preset.goals || [])}
@@ -5658,63 +6517,55 @@ function getExperienceDescriptionsFromVisualEditor() {
   }, {});
 }
 
-async function completeLearningGoal(student, goalId) {
+const pendingGoalChanges = new Set();
+
+async function changeLearningGoal(student, goalId, completed, control) {
   const studentId = getStudentIdentity(student);
-  if (!studentId) return;
-
-  const access = resolveUserAccess(getState()?.auth?.user);
-  if (!access.canUpdateRouteProgress) return;
-
-  const currentRoute = buildDefaultRouteState(student, getStudentRoute(studentId));
-  if (isMapManagedRoute(currentRoute) && currentRoute?.progressIdentityReady !== true) {
-    setAppError(
-      currentRoute?.progressIdentityMessage ||
-        "No se puede guardar progreso hasta confirmar el ID canónico del estudiante."
-    );
+  const processKey = currentProfileProcessKey;
+  const context = `${studentId}:${processKey}`;
+  const controls = "[data-route-goal-check], [data-route-goal-undo]";
+  const resetCheckbox = () => { if (completed) control.checked = false; };
+  if (!studentId || pendingGoalChanges.has(context) ||
+      !resolveUserAccess(getState()?.auth?.user).canUpdateRouteProgress) {
+    resetCheckbox();
     return;
   }
-  const routePreset = resolveRoutePreset(student, currentRoute);
-  const goal = (routePreset?.goals || GUITAR_ROUTE_PRESET).find((item) => item.id === goalId);
-  if (!goal) return;
 
-  const completedGoalIds = new Set(currentRoute.completedGoalIds || []);
-  if (completedGoalIds.has(goal.id)) return;
-
-  completedGoalIds.add(goal.id);
-
-  const history = Array.isArray(currentRoute.history) ? [...currentRoute.history] : [];
-  history.push({
-    goalId: goal.id,
-    title: goal.title,
-    component: goal.component,
-    experience: goal.experience,
+  const route = buildDefaultRouteState(student, getStudentRoute(studentId));
+  if (isMapManagedRoute(route) && route.progressIdentityReady !== true) {
+    resetCheckbox();
+    setAppError(route.progressIdentityMessage || "Confirma la identidad del estudiante antes de guardar el objetivo.");
+    return;
+  }
+  const goal = (resolveRoutePreset(student, route)?.goals || GUITAR_ROUTE_PRESET).find(item => item.id === goalId);
+  if (!goal) {
+    resetCheckbox();
+    return;
+  }
+  const entry = {
+    goalId, title: goal.title, component: goal.component, experience: goal.experience,
     completedAt: new Date().toISOString(),
-  });
-
-  const nextRoute = buildDefaultRouteState(student, {
-    ...currentRoute,
-    completedGoalIds: [...completedGoalIds],
-    history,
-  });
-
-  const previousGoals = buildStudentGoalsFromRoute(currentRoute, student);
-  const nextGoals = buildStudentGoalsFromRoute(nextRoute, student);
-
+  };
+  const root = viewRoot;
+  const buttons = [...(root?.querySelectorAll(controls) || [])].filter(item => !item.disabled);
+  const isSameProcess = () => currentProfileStudentKey === studentId && currentProfileProcessKey === processKey;
+  pendingGoalChanges.add(context);
+  buttons.forEach(item => { item.disabled = true; });
   clearAppError();
-  setStudentRoute(studentId, nextRoute);
-  setStudentGoals(studentId, nextGoals);
-
   try {
-    const savedRoute = await persistLearningRouteProgress(student, nextRoute);
-    setStudentRoute(studentId, savedRoute);
-    setStudentGoals(studentId, buildStudentGoalsFromRoute(savedRoute, student));
+    const saved = await persistLearningRouteProgress(student, route, { goalId, completed, entry });
+    if (isSameProcess()) {
+      routeLoadVersion += 1;
+      setStudentRoute(studentId, saved);
+      setStudentGoals(studentId, buildStudentGoalsFromRoute(saved, student));
+      showSuccess(completed ? "Objetivo logrado y guardado." : "Objetivo devuelto a pendientes.");
+    }
   } catch (error) {
-    console.error("Error guardando avance de la ruta:", error);
-    setStudentRoute(studentId, currentRoute);
-    setStudentGoals(studentId, previousGoals);
-    setAppError(
-      error?.message || "No se pudo guardar el avance de la ruta."
-    );
+    resetCheckbox();
+    if (isSameProcess()) setAppError(error?.message || "No se pudo guardar el objetivo. Intenta de nuevo.");
+  } finally {
+    pendingGoalChanges.delete(context);
+    buttons.forEach(item => { if (item.isConnected) item.disabled = false; });
   }
 }
 
@@ -5786,61 +6637,6 @@ async function saveManualLearningRoute(student) {
     setStudentRoute(studentId, currentRoute);
     setStudentGoals(studentId, previousGoals);
     setAppError(error?.message || "No se pudo guardar la ruta manual.");
-  }
-}
-
-async function undoLearningGoal(student, goalId) {
-  const studentId = getStudentIdentity(student);
-  if (!studentId) return;
-
-  const access = resolveUserAccess(getState()?.auth?.user);
-  if (!access.canUpdateRouteProgress) return;
-
-  const currentRoute = buildDefaultRouteState(student, getStudentRoute(studentId));
-  if (isMapManagedRoute(currentRoute) && currentRoute?.progressIdentityReady !== true) {
-    setAppError(
-      currentRoute?.progressIdentityMessage ||
-        "No se puede guardar progreso hasta confirmar el ID canónico del estudiante."
-    );
-    return;
-  }
-  const routePreset = resolveRoutePreset(student, currentRoute);
-  const goal = (routePreset?.goals || GUITAR_ROUTE_PRESET).find((item) => item.id === goalId);
-  if (!goal) return;
-
-  const completedGoalIds = new Set(currentRoute.completedGoalIds || []);
-  if (!completedGoalIds.has(goal.id)) return;
-
-  completedGoalIds.delete(goal.id);
-
-  const history = Array.isArray(currentRoute.history)
-    ? currentRoute.history.filter((entry) => toStringSafe(entry?.goalId) !== goal.id)
-    : [];
-
-  const nextRoute = buildDefaultRouteState(student, {
-    ...currentRoute,
-    completedGoalIds: [...completedGoalIds],
-    history,
-  });
-
-  const previousGoals = buildStudentGoalsFromRoute(currentRoute, student);
-  const nextGoals = buildStudentGoalsFromRoute(nextRoute, student);
-
-  clearAppError();
-  setStudentRoute(studentId, nextRoute);
-  setStudentGoals(studentId, nextGoals);
-
-  try {
-    const savedRoute = await persistLearningRouteProgress(student, nextRoute);
-    setStudentRoute(studentId, savedRoute);
-    setStudentGoals(studentId, buildStudentGoalsFromRoute(savedRoute, student));
-  } catch (error) {
-    console.error("Error quitando logro de la ruta:", error);
-    setStudentRoute(studentId, currentRoute);
-    setStudentGoals(studentId, previousGoals);
-    setAppError(
-      error?.message || "No se pudo quitar el objetivo logrado."
-    );
   }
 }
 
@@ -6288,7 +7084,7 @@ function renderHistorySection(label, value, options = {}) {
   `;
 }
 
-function renderHistoryListSection(label, values = []) {
+function renderHistoryListSection(label, values = [], component = "", resources = []) {
   const list = normalizeTags(values);
   if (!list.length) return "";
 
@@ -6296,7 +7092,24 @@ function renderHistoryListSection(label, values = []) {
     <section class="teaching-history-section">
       <p class="teaching-history-section__label">${escapeHtml(label)}</p>
       <div class="teaching-history-card__chips">
-        ${list.map((value) => `<span class="badge badge--soft">${escapeHtml(value)}</span>`).join("")}
+        ${list.map((value) => {
+          const resource = (Array.isArray(resources) ? resources : []).find(item =>
+            item?.component === component && repairVisibleText(item.activity) === value
+          );
+          const links = (Array.isArray(resource?.links) ? resource.links : []).flatMap(link => {
+            const url = safeResourceUrl(link?.url);
+            return url ? [`<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(link.title || "Abrir recurso")} ↗</a>`] : [];
+          });
+          const activity = `<span class="badge badge--soft">${escapeHtml(value)}</span>`;
+          if (!links.length) return activity;
+          return `<div class="history-activity-resource">${activity}
+            <div class="history-activity-resource__links">
+              <strong>${escapeHtml(resource.title || "Recurso")}</strong>
+              ${resource.note ? `<p>${escapeHtml(resource.note)}</p>` : ""}
+              ${links.join("")}
+            </div>
+          </div>`;
+        }).join("")}
       </div>
     </section>
   `;
@@ -7819,10 +8632,10 @@ async function saveImportedBitacoras(student, items = [], options = {}) {
   return { created, skipped };
 }
 
-function getBitacorasFromState(studentOrRef, { scope = "active" } = {}) {
+function getBitacorasFromState(studentOrRef, { scope = "active", processKey = currentProfileProcessKey } = {}) {
   const selectedProcess =
     studentOrRef && typeof studentOrRef === "object"
-      ? resolveStudentProcess(studentOrRef, currentProfileProcessKey)
+      ? resolveStudentProcess(studentOrRef, processKey)
       : null;
   const studentRef =
     studentOrRef && typeof studentOrRef === "object"
@@ -7836,7 +8649,7 @@ function getBitacorasFromState(studentOrRef, { scope = "active" } = {}) {
   const applyProcessFilter = (items = []) => {
     if (scope === "all") return items;
 
-    const safeProcessKey = toStringSafe(currentProfileProcessKey);
+    const safeProcessKey = toStringSafe(processKey);
     const selectedDetails = [
       selectedProcess?.detalle,
       selectedProcess?.label,
@@ -7966,6 +8779,7 @@ function normalizeStudentOverrides(overrides = {}, allowedStudentIds = []) {
         return;
       }
 
+      normalized.activityResources = filterOverrideResources(source);
       next[safeStudentId] = normalized;
     }
   );
@@ -8219,6 +9033,7 @@ function cleanupView() {
     profileHistorySearchDebounceTimer = null;
   }
 
+  routeLoadVersion += 1;
   viewRoot = null;
   currentNavigateTo = null;
   currentSubscribe = null;
@@ -8244,3 +9059,4 @@ function renderProcessSelectOptions(processes = [], activeKey = "") {
 function getRequestedProcessFromPayload(payload) {
   return toStringSafe(payload?.processKey || payload?.processRef || payload?.process);
 }
+

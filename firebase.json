@@ -16,6 +16,15 @@
         "firebase-debug.log",
         "firebase-debug.*.log"
       ]
+    },
+    {
+      "source": "functions-staff",
+      "codebase": "staff-access",
+      "ignore": [
+        "node_modules",
+        "test",
+        "*.log"
+      ]
     }
   ],
   "hosting": {
@@ -50,6 +59,15 @@
           {
             "key": "Referrer-Policy",
             "value": "strict-origin-when-cross-origin"
+          }
+        ]
+      },
+      {
+        "source": "**/*.@(js|css)",
+        "headers": [
+          {
+            "key": "Cache-Control",
+            "value": "no-cache"
           }
         ]
       }

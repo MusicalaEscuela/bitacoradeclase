@@ -1,4 +1,12 @@
-﻿// js/views/editor.view.js
+import { readRepertoireEntries } from "../utils/repertoire-entries.js";
+import { callFunction as callProcessTools } from "../firebase.client.js?v=20261009.1";
+import { formatProcessSamples, parseProcessSamples, renderProcessSamples } from "../utils/process-samples.js";
+import { hasRequiredComponent, requiredComponentMessage } from "../utils/required-components.js";
+import { addAutomaticResources, isUltimateRealisticRock } from "../utils/automatic-activity-resources.js";
+import { isResourceComponent, activityResource, putActivityResource, safeResourceUrl } from "../utils/activity-resources.js";
+import { pickActivityResource } from "../ui/activity-resource-picker.js";
+import { DIAGNOSIS_FIELDS, diagnosisForStudent, renderDiagnosis } from "../utils/initial-diagnosis.js?v=20261101.1";
+// js/views/editor.view.js
 
 import { CONFIG, canUseGroupBitacoras } from "../config.js?v=20261009.1";
 import { canViewStudent, resolveUserAccess } from "../authz.js";
@@ -7,8 +15,13 @@ import {
   getSelectedStudentId,
   getSelectedStudentBitacoras,
   getCurrentDraft,
+  getSlice,
+  getStudentById as getCachedStudentById,
+  getSelectedStudentIds,
   getAllStudents,
   setCurrentView,
+  setSelectedStudent,
+  upsertStudents,
   setAppError,
   clearAppError,
   setAppSaving,
@@ -23,25 +36,26 @@ import {
   setUploading,
   addUploadedFiles,
   clearUploads,
-} from "../state.js?v=20260815.2";
+} from "../state.js?v=20261205.1-obras";
 
 import {
   getBitacorasByStudentIds,
   createBitacora,
   updateBitacora,
   deleteBitacora,
-} from "../api/bitacoras.api.js?v=20261019.2";
+} from "../api/bitacoras.api.js?v=20261205.1-obras";
 
-import { getStudentProfile } from "../api/students.api.js?v=20261010.1";
+import { getStudents, getStudentProfile } from "../api/students.api.js?v=20261010.1";
 
 import {
   getCatalogs,
   getEmptyCatalogs,
-} from "../api/catalogs.api.js";
+} from "../api/catalogs.api.js?v=20261106.1";
 
 import { uploadFileResumable } from "../firebase.client.js?v=20261009.1";
 import {
   showSuccess,
+  showError,
   showLoadingToast,
   resolveLoadingToast,
   updateToast,
@@ -92,6 +106,7 @@ let currentSubscribe = null;
 let currentEditorStudentKey = null;
 let currentEditorMode = CONFIG?.modes?.individual || "individual";
 let currentEditorProcessKey = "";
+let pendingIndividualProcessChoice = false;
 // Marca si el usuario ya intervino manualmente el campo Docentes (agrego/quito).
 // Mientras sea false y el campo este vacio, se inyecta el docente sugerido del proceso.
 let docentesTouched = false;
@@ -152,13 +167,18 @@ function isGroupPlaceholderStudent(student) {
 
 export async function beforeEnter({ payload, navigateTo } = {}) {
   clearAppError();
+  if (payload?.pendingClass) {
+    Object.assign(payload, await preparePendingClass(payload.pendingClass));
+  }
 
   const state = getState();
   const access = resolveUserAccess(state?.auth?.user);
   const requestedStudentRef = resolveStudentRefFromPayload(payload);
   const requestedMode = getRequestedModeFromPayload(payload);
+  pendingIndividualProcessChoice = !payload?.pendingClass && !getRequestedBitacoraIdFromPayload(payload) &&
+    requestedMode !== CONFIG.modes.group;
   const requestedProcessRef = getRequestedProcessFromPayload(payload);
-  const student = getStudentFromState(state, requestedStudentRef);
+  let student = getStudentFromState(state, requestedStudentRef);
 
   if (!student || !canViewStudent(state?.auth?.user, getStudentIdentity(student))) {
     setAppError("No hay un estudiante seleccionado.");
@@ -168,14 +188,34 @@ export async function beforeEnter({ payload, navigateTo } = {}) {
     return;
   }
 
+  const catalogsReady = ensureCatalogsLoaded();
+
+  if (pendingIndividualProcessChoice) {
+    try {
+      const profile = await getStudentProfile(getStudentIdentity(student));
+      if (profile) {
+        updateStudentProfile(profile);
+        student = getStudentFromState(getState(), requestedStudentRef) || profile;
+      }
+    } catch (error) {
+      console.warn("No se pudo actualizar la lista de procesos del estudiante:", error);
+    }
+  }
+
   currentEditorStudentKey = getStudentIdentity(student);
   currentEditorProcessKey =
     resolveStudentProcess(student, requestedProcessRef)?.processKey || "";
 
-  await ensureCatalogsLoaded();
-  await ensureBitacorasLoaded(student);
-
+  const resumedDraft = getCurrentDraft();
+  if (payload?.resumeProcessDraft === true && draftBelongsToContext(resumedDraft, student)) {
+    await catalogsReady;
+    currentEditingBitacoraId = toStringSafe(resumedDraft.editingBitacoraId);
+    currentEditingUpdatedAt = Number(payload.editingUpdatedAt) || 0;
+    docentesTouched = payload.docentesTouched === true;
+    return;
+  }
   const requestedBitacoraId = getRequestedBitacoraIdFromPayload(payload);
+  await Promise.all([catalogsReady, requestedBitacoraId ? ensureBitacorasLoaded(student) : undefined]);
   if (requestedBitacoraId) {
     prepareBitacoraForEditing(student, requestedBitacoraId);
     return;
@@ -196,7 +236,7 @@ export async function beforeEnter({ payload, navigateTo } = {}) {
       draft,
       student,
       mode: requestedMode,
-      allStudents: getAllStudentsFromState(getState()),
+      allStudents: getAllStudents(),
     });
 
     updateDraft(nextDraft);
@@ -259,6 +299,43 @@ export async function render({
   const draft = getDraftForContext(student);
   currentEditorMode = draft.mode || CONFIG.modes.individual;
 
+  const processes = normalizeStudentProcesses(student);
+  if (pendingIndividualProcessChoice && currentEditorMode === CONFIG.modes.individual && processes.length > 1) {
+    root.innerHTML = `<section class="card" aria-labelledby="new-log-process-title">
+      <h2 id="new-log-process-title" tabindex="-1">¿En qué proceso quieres crear la bitácora?</h2>
+      <p>${escapeHtml(getStudentName(student))}</p>
+      <div class="field">
+        <label class="field__label" for="new-log-process">Proceso</label>
+        <select class="field__input" id="new-log-process">
+          <option value="">Selecciona un proceso</option>
+          ${processes.map(process => `<option value="${escapeHtml(process.processKey)}">${escapeHtml(process.label || process.detalle || process.programa || process.arte || "Proceso")}</option>`).join("")}
+        </select>
+      </div>
+      <button type="button" class="btn btn--primary" data-process-continue disabled>Continuar</button>
+      <button type="button" class="btn btn--secondary" data-process-cancel>Volver</button>
+    </section>`;
+    const select = root.querySelector("#new-log-process");
+    const continueButton = root.querySelector("[data-process-continue]");
+    select.addEventListener("change", () => { continueButton.disabled = !select.value; });
+    continueButton.addEventListener("click", async () => {
+      if (!processes.some(process => process.processKey === select.value)) return;
+      continueButton.disabled = true;
+      pendingIndividualProcessChoice = false;
+      currentEditorProcessKey = select.value;
+      if (getCurrentDraft()?.processKey !== select.value) {
+        resetDraftForContext({ mode: CONFIG.modes.individual, student });
+      }
+      await render({ root, state: getState(), config: safeConfig, navigateTo, subscribe,
+        payload: { ...payload, processKey: select.value } });
+    });
+    root.querySelector("[data-process-cancel]").addEventListener("click", () => {
+      pendingIndividualProcessChoice = false;
+      currentNavigateTo?.(CONFIG.routes.profile, { studentId: getStudentIdentity(student), id: getStudentIdentity(student) });
+    });
+    root.querySelector("#new-log-process-title").focus();
+    return;
+  }
+  pendingIndividualProcessChoice = false;
   const bitacoras = getBitacorasFromState(student);
 
   root.innerHTML = buildMusicalaEditorMarkup({
@@ -278,7 +355,14 @@ export async function render({
   setupSubscription(safeConfig, currentEditorStudentKey);
 }
 
-export async function afterEnter() {
+export async function afterEnter({ payload } = {}) {
+  // El historial sigue siendo necesario para editar una entrada existente.
+  // Para una nueva, puede cargarse con el formulario ya disponible.
+  if (!getRequestedBitacoraIdFromPayload(payload)) {
+    const student = getStudentFromState(getState(), currentEditorStudentKey);
+    if (student) void ensureBitacorasLoaded(student);
+  }
+
   const firstField = viewRoot?.querySelector(
     "#bitacora-process-select, #bitacora-fecha, #bitacora-form input:not([type='hidden']):not([type='radio']):not([disabled]), #bitacora-form select:not([disabled]), #bitacora-form textarea:not([disabled])"
   );
@@ -307,10 +391,14 @@ function setupSubscription(config, preferredStudentRef = null) {
 
   if (typeof currentSubscribe !== "function") return;
 
-  unsubscribeView = currentSubscribe((nextState) => {
+  unsubscribeView = currentSubscribe((nextState, change) => {
     if (!viewRoot || !viewRoot.isConnected) return;
 
     const state = nextState || getState();
+    if (change?.type === "appStatus") {
+      updateSaveButtonState(Boolean(state.app?.saving));
+      return;
+    }
     const student = getStudentFromState(
       state,
       preferredStudentRef || currentEditorStudentKey
@@ -323,7 +411,11 @@ function setupSubscription(config, preferredStudentRef = null) {
     }
 
     currentEditorStudentKey = getStudentIdentity(student);
-    renderReactiveBlocks(state, config, currentEditorStudentKey);
+    if (change?.type === "history") {
+      renderHistoryBlock(student, state, config);
+      return;
+    }
+    renderReactiveBlocks(state, config, currentEditorStudentKey, { draftOnly: change?.type === "draft" || change?.type === "uploads" });
   });
 }
 
@@ -447,6 +539,7 @@ function buildEditorMarkup({
             </header>
 
             <form id="bitacora-form" class="bitacora-form" novalidate>
+              <div id="initial-diagnosis-form"></div>
               <div class="form-grid form-grid--modes">
                 <fieldset class="field field--radio-group">
                   <legend class="field__label">Tipo de bitacora</legend>
@@ -570,20 +663,7 @@ function buildEditorMarkup({
                 >${escapeHtml(draft.contenido || "")}</textarea>
               </label>
 
-              <label class="field">
-                <span class="field__label">Adjuntar evidencias</span>
-                <input
-                  id="bitacora-archivos"
-                  name="archivos"
-                  type="file"
-                  class="field__input"
-                  multiple
-                  accept="image/*,video/*,application/pdf,audio/*"
-                />
-                <small class="field__hint">
-                  Seleccionen imágenes, fotos, videos, audios o PDF desde el dispositivo.
-                </small>
-              </label>
+              ${renderAttachmentPickers()}
 
               <section class="audio-recorder" aria-labelledby="audio-recorder-title">
                 <div>
@@ -662,6 +742,24 @@ function bindEditorEvents(student) {
   const processSelect = viewRoot.querySelector("#bitacora-process-select");
   const fechaInput = viewRoot.querySelector("#bitacora-fecha");
   const horaInput = viewRoot.querySelector("#bitacora-hora");
+  const horaControl = viewRoot.querySelector("[data-class-time]");
+  if (horaControl && horaInput) {
+    const [horas, minutos, periodo] = horaControl.querySelectorAll("select");
+    horaControl.addEventListener("change", (event) => {
+      if (!event.target.matches("select")) return;
+      const completa = Boolean(horas.value && minutos.value && periodo.value);
+      horas.setCustomValidity(completa ? "" : "Completa la hora, los minutos y el período, o borra la hora.");
+      if (!completa) return;
+      const hora = Number(horas.value) % 12 + (periodo.value === "pm" ? 12 : 0);
+      horaInput.value = `${String(hora).padStart(2, "0")}:${minutos.value}`;
+      horaInput.dispatchEvent(new Event("change"));
+    });
+    horaControl.querySelector("[data-clear-class-time]").addEventListener("click", () => {
+      syncClassTimeControls(horaControl, "");
+      horaInput.dispatchEvent(new Event("change"));
+      horas.focus();
+    });
+  }
   const tituloInput = viewRoot.querySelector("#bitacora-titulo");
   const etiquetasInput = viewRoot.querySelector("#bitacora-etiquetas");
   const tareasInput = viewRoot.querySelector("#bitacora-tareas");
@@ -671,6 +769,7 @@ function bindEditorEvents(student) {
   const obrasInput = viewRoot.querySelector("#bitacora-componente-obras");
   const contenidoInput = viewRoot.querySelector("#bitacora-contenido");
   const archivosInput = viewRoot.querySelector("#bitacora-archivos");
+  const fotosInput = viewRoot.querySelector("#bitacora-fotos");
   const videosInput = viewRoot.querySelector("#bitacora-videos");
   const audioStartBtn = viewRoot.querySelector("#bitacora-audio-start-btn");
   const audioStopBtn = viewRoot.querySelector("#bitacora-audio-stop-btn");
@@ -681,6 +780,19 @@ function bindEditorEvents(student) {
   const printBtn = viewRoot.querySelector("#bitacora-print-btn");
   const backSearchBtn = viewRoot.querySelector("#editor-back-search-btn");
   const openProfileBtn = viewRoot.querySelector("#editor-open-profile-btn");
+  viewRoot.querySelector("[data-bitacora-repertoire-choice]")?.addEventListener("change", event => {
+    const input = event.target.closest("[data-repertoire-work]");
+    if (!input) return;
+    const draft = getDraftForContext(student);
+    const id = input.dataset.repertoireStudent;
+    const work = input.dataset.repertoireWork;
+    const selections = { ...draft.metadata?.repertoireSelections };
+    const remaining = (selections[id] || []).filter(name => activityCatalogKey(name) !== activityCatalogKey(work));
+    selections[id] = input.checked ? [...remaining, work] : remaining;
+    updateDraft({ metadata: { ...draft.metadata, repertoireSelections: selections } }, { notify: false });
+    renderRepertoireChoices(student);
+  });
+  renderRepertoireChoices(student);
   const modeInputs = viewRoot.querySelectorAll('input[name="modoBitacora"]');
   const groupSearchInput = viewRoot.querySelector("#group-students-search");
   const groupResultsContainer = viewRoot.querySelector("#group-students-results");
@@ -693,6 +805,7 @@ function bindEditorEvents(student) {
     horaInput,
     tituloInput,
     tareasInput,
+    viewRoot.querySelector("#bitacora-process-samples"),
     contenidoInput,
   ].forEach((input) => {
     if (!input) return;
@@ -719,7 +832,19 @@ function bindEditorEvents(student) {
 
       const studentId = button.getAttribute("data-group-add-student");
       const previousSearch = groupSearchInput?.value;
-      const added = await addStudentToGroupDraft(student, studentId);
+      if (button.disabled) return;
+      button.disabled = true;
+      const previousLabel = button.textContent;
+      button.textContent = "Agregando…";
+      let added = false;
+      try {
+        added = await addStudentToGroupDraft(student, studentId);
+      } finally {
+        if (button.isConnected) {
+          button.disabled = false;
+          button.textContent = previousLabel;
+        }
+      }
       // No borrar una búsqueda nueva escrita mientras se cargaba el perfil.
       if (added && groupSearchInput && groupSearchInput.value === previousSearch) {
         groupSearchInput.value = "";
@@ -789,6 +914,15 @@ function bindEditorEvents(student) {
         const currentOverride = getStudentOverrideForDraft(currentDraft, studentId);
 
         toggleStudentOverride(student, studentId, !currentOverride.enabled);
+        return;
+      }
+
+      const addTypedWork = event.target.closest("[data-override-add-work]");
+      if (addTypedWork) {
+        const input = addTypedWork.closest(".multi-value-entry")?.querySelector("[data-override-input]");
+        if (input) {
+          addStudentOverrideValue(input.dataset.overrideInput, input.value, student);
+        }
         return;
       }
 
@@ -911,13 +1045,19 @@ function bindEditorEvents(student) {
       const input = event.target.closest("[data-override-input]");
       if (!input) return;
 
-      if (event.key === "Enter" || event.key === ",") {
+      if (event.isComposing) return;
+
+      const inputKey = input.dataset.overrideInput;
+      const isWork = inputKey.endsWith(":componenteObras");
+      if (event.key === "Enter" || (event.key === "," && !isWork)) {
         event.preventDefault();
-        addStudentOverrideValue(input.getAttribute("data-override-input"), input.value, student);
+        addStudentOverrideValue(inputKey, input.value, student);
       }
     });
 
   }
+
+  fotosInput?.addEventListener("change", (event) => handleFilesChange(event, student));
 
   if (archivosInput) {
     archivosInput.addEventListener("change", (event) =>
@@ -1062,8 +1202,49 @@ function bindEditorEvents(student) {
     });
   });
 
+  viewRoot.querySelectorAll("[data-suggest-activity]").forEach(button => {
+    button.addEventListener("click", async () => {
+      const component = button.dataset.suggestActivity;
+      const input = viewRoot.querySelector(`[data-multi-input="${component}"]`);
+      const status = button.parentElement.querySelector("[data-activity-suggestion-status]");
+      const label = input?.value.trim() || "";
+      if (!activityCatalogKey(label) || label.length > 160) {
+        status.textContent = "Escribe el nombre de la actividad en el campo de arriba (hasta 160 caracteres).";
+        input?.focus();
+        return;
+      }
+      const existing = [...getMultiFieldOptions(component, input), ...getMultiValueSelection(component)]
+        .find(option => activityCatalogKey(option) === activityCatalogKey(label));
+      if (existing) {
+        addMultiValueSelection(component, existing, student);
+        status.textContent = "La actividad ya existe. Se agregó a la bitácora.";
+        return;
+      }
+      button.disabled = true;
+      status.textContent = "Enviando sugerencia…";
+      try {
+        const result = await callProcessTools("bitacoraProcessTools", { operation: "suggest", component, label });
+        if (!button.isConnected) return;
+        const currentQuery = input.value;
+        addMultiValueSelection(component, result.label || label, student);
+        if (currentQuery.trim() !== label) input.value = currentQuery;
+        const messages = {
+          existing: "Ya existe en el catálogo. Se agregó a la bitácora.",
+          pending: "Ya estaba pendiente de revisión. Se agregó a la bitácora.",
+          rejected: "Se agregó a la bitácora. La sugerencia ya se había revisado.",
+          submitted: "Se agregó a la bitácora y se envió a revisión.",
+        };
+        status.textContent = messages[result.status] || "Se agregó a la bitácora.";
+      } catch (error) {
+        status.textContent = error?.message || "No se pudo enviar la sugerencia. Intenta de nuevo.";
+      } finally {
+        button.disabled = false;
+      }
+    });
+  });
+
   viewRoot.querySelectorAll("[data-picker-options]").forEach((container) => {
-    container.addEventListener("click", (event) => {
+    container.addEventListener("click", async (event) => {
       const toggleButton = event.target.closest("[data-picker-toggle-option]");
       if (toggleButton) {
         const key = toggleButton.getAttribute("data-picker-toggle-option");
@@ -1193,10 +1374,34 @@ function bindEditorEvents(student) {
     });
   }
 
+  viewRoot.querySelector("[data-editor-process-tools]")?.addEventListener("click", (event) => {
+    const section = event.target.closest("[data-editor-process-section]")?.dataset.editorProcessSection;
+    if (!section || !form || form.dataset.submitPending) return;
+    handleDraftInput(student, { notify: false, renderMeta: false });
+    const studentId = getStudentIdentity(student);
+    const resumeEditor = {
+      studentId, processKey: currentEditorProcessKey, resumeProcessDraft: true,
+      editingUpdatedAt: currentEditingUpdatedAt, docentesTouched,
+    };
+    currentNavigateTo?.(CONFIG.routes.profile, {
+      studentId, processKey: currentEditorProcessKey, processSection: section, resumeEditor,
+    });
+  });
+
   if (form) {
+    form.addEventListener("input", (event) => {
+      if (event.target.matches("[data-diagnosis-field]")) captureDiagnosisInput(student, event.target);
+    });
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
-      await handleSubmit(student);
+      if (form.dataset.submitPending) return;
+      if (horaControl && !horaControl.querySelector("select").reportValidity()) return;
+      form.dataset.submitPending = "true";
+      try {
+        await handleSubmit(student);
+      } finally {
+        delete form.dataset.submitPending;
+      }
     });
   }
 }
@@ -1212,7 +1417,7 @@ function bindMissingStateEvents() {
   }
 }
 
-function renderReactiveBlocks(state, config, preferredStudentRef = null) {
+function renderReactiveBlocks(state, config, preferredStudentRef = null, { draftOnly = false } = {}) {
   const student = getStudentFromState(
     state,
     preferredStudentRef || currentEditorStudentKey
@@ -1223,15 +1428,14 @@ function renderReactiveBlocks(state, config, preferredStudentRef = null) {
   const studentContainer = viewRoot.querySelector("#editor-student-summary");
   const historyContainer = viewRoot.querySelector("#bitacoras-history");
 
-  if (studentContainer) {
+  if (studentContainer && !draftOnly) {
     studentContainer.innerHTML = renderStudentSummaryCompact(student);
   }
 
-  renderHistoryBlock(student, state, config);
+  if (!draftOnly) renderHistoryBlock(student, state, config);
 
-  refillFormIfNeeded(student);
+  refillFormIfNeeded(student, { renderOverrides: false });
   renderGroupSelectionBlocks(student);
-  renderStudentOverridesBlock(student);
   renderFilesPreviewBlock(student);
   renderDraftMetaBlock(student);
   updateSaveButtonState(Boolean(state?.app?.saving));
@@ -1265,8 +1469,118 @@ function placeTasksAndCategoriesAfterComponents() {
   }
 }
 
+function availableRepertoireWorks(draft, studentId) {
+  const shared = parseStructuredContent(draft.contenido || "").componenteObras || [];
+  const override = draft.studentOverrides?.[studentId];
+  const personal = override?.enabled ? override.componenteObras || [] : [];
+  return [...new Map([...shared, ...personal].map(name => [activityCatalogKey(name), name])).values()];
+}
+
+function selectedRepertoireWorks(draft, studentIds) {
+  return Object.fromEntries(studentIds.flatMap(studentId => {
+    const selected = new Set((draft.metadata?.repertoireSelections?.[studentId] || []).map(activityCatalogKey));
+    const works = availableRepertoireWorks(draft, studentId).filter(name => selected.has(activityCatalogKey(name)));
+    return works.length ? [[studentId, works]] : [];
+  }));
+}
+
+function repertoireDuplicateKey(value) {
+  return activityCatalogKey(value).replace(/[^a-z0-9]/g, "");
+}
+
+function getExistingRepertoireKeys(studentId) {
+  const profile = getStudentFromState(getState(), studentId) || {};
+  const aliases = getStudentLinkedIds(profile).map(id => getStudentFromState(getState(), id)).filter(Boolean);
+  return new Set([profile, ...aliases].flatMap(readRepertoireEntries).map(item =>
+    repertoireDuplicateKey(typeof item === "string" ? item : item?.nombre || item?.name || item?.title || item?.cancion)
+  ).filter(Boolean));
+}
+
+async function confirmRepertoireOnCreate(draft, student) {
+  const participants = getSelectedStudentsForDraft(draft, student, getDraftStudentRecords(draft, student));
+  const offers = participants.flatMap(({ id, name }) => {
+    const existing = getExistingRepertoireKeys(id);
+    const works = availableRepertoireWorks(draft, id).map(title => ({
+      title, duplicate: existing.has(repertoireDuplicateKey(title)),
+    }));
+    return works.length ? [{ id, name, works }] : [];
+  });
+  const selections = {};
+  if (offers.some(({ works }) => works.some(work => !work.duplicate))) {
+    const byStudent = draft.metadata?.repertoireSelections || {};
+    const dialog = document.createElement("dialog");
+    dialog.className = "repertoire-picker";
+    dialog.setAttribute("aria-labelledby", "repertoire-confirm-title");
+    dialog.innerHTML = `<form method="dialog" class="repertoire-picker__form">
+      <header><h2 id="repertoire-confirm-title">¿Qué obras quieres agregar al repertorio?</h2>
+      <p>Elige las obras por estudiante. Las obras ya guardadas aparecen bloqueadas.</p></header>
+      <div class="repertoire-picker__list">
+      ${offers.map(({ id, name, works }, personIndex) => {
+        const chosen = new Set((byStudent[id] || []).map(activityCatalogKey));
+        return `<fieldset class="repertoire-picker__group"><legend>${escapeHtml(name)}</legend>
+          ${works.map((work, workIndex) => `<label class="repertoire-picker__row"><input type="checkbox" data-person="${personIndex}" data-work="${workIndex}" ${work.duplicate ? "disabled" : chosen.has(activityCatalogKey(work.title)) ? "checked" : ""}><span>${escapeHtml(work.title)}</span>${work.duplicate ? '<small>Ya guardada</small>' : ""}</label>`).join("")}
+        </fieldset>`;
+      }).join("")}
+      </div><div class="repertoire-picker__actions">
+        <button class="btn btn--ghost" type="submit" value="skip">Solo guardar bitácora</button>
+        <button class="btn btn--primary" type="submit" value="add" disabled>Guardar y agregar selección</button>
+      </div>
+    </form>`;
+    const add = dialog.querySelector('[value="add"]');
+    const updateSelection = () => {
+      add.disabled = !dialog.querySelector("input:checked:not(:disabled)");
+    };
+    dialog.addEventListener("change", updateSelection);
+    updateSelection();
+    document.body.append(dialog);
+    await new Promise(resolve => {
+      dialog.addEventListener("close", resolve, { once: true });
+      dialog.showModal();
+    });
+    if (dialog.returnValue === "add") {
+      for (const input of dialog.querySelectorAll("input:checked:not(:disabled)")) {
+        const person = offers[Number(input.dataset.person)];
+        (selections[person.id] ||= []).push(person.works[Number(input.dataset.work)].title);
+      }
+    }
+    dialog.remove();
+  }
+  return { ...draft, metadata: { ...draft.metadata, repertoireSelections: selections } };
+}
+
+function renderRepertoireChoices(student) {
+  const panel = viewRoot?.querySelector("[data-bitacora-repertoire-choice]");
+  if (!panel) return;
+  const draft = getDraftForContext(student);
+  const participants = getSelectedStudentsForDraft(draft, student, getDraftStudentRecords(draft, student));
+  const html = participants.map(({ id, name }) => {
+    const works = availableRepertoireWorks(draft, id);
+    if (!works.length) return "";
+    const existing = getExistingRepertoireKeys(id);
+    const checked = new Set((draft.metadata?.repertoireSelections?.[id] || []).map(activityCatalogKey));
+    return `<fieldset class="field">
+      ${participants.length > 1 ? `<legend>${escapeHtml(name)}</legend>` : ""}
+      ${works.map(work => {
+        const key = activityCatalogKey(work);
+        const inRepertoire = existing.has(repertoireDuplicateKey(work));
+        const isChecked = checked.has(key);
+        return `<label><input type="checkbox" data-repertoire-work="${escapeHtml(work)}"
+          data-repertoire-student="${escapeHtml(id)}"${isChecked ? " checked" : ""}${inRepertoire && !isChecked ? " disabled" : ""}>
+          ${escapeHtml(work)}${inRepertoire ? " · Ya está en el repertorio" : ""}</label>`;
+      }).join("")}
+    </fieldset>`;
+  }).join("");
+  panel.hidden = !html;
+  const target = panel.querySelector("[data-bitacora-repertoire-choices]");
+  if (target.dataset.markup !== html) {
+    target.innerHTML = html;
+    target.dataset.markup = html;
+  }
+}
+
 function handleDraftInput(student, options = {}) {
   const draft = updateDraftFromForm(student, options);
+  renderRepertoireChoices(student);
   if (options.renderMeta !== false) {
     renderDraftMetaBlock(student);
   }
@@ -1274,21 +1588,39 @@ function handleDraftInput(student, options = {}) {
 }
 
 function scheduleDraftInput(student) {
-  if (draftInputDebounceTimer) {
-    clearTimeout(draftInputDebounceTimer);
-  }
+  // Actualizar el borrador de inmediato protege el texto de renders asíncronos.
   lastSaveNotice = "";
-  // El contenido debe entrar al state en el mismo evento de escritura. Antes
-  // quedaba una ventana de 140 ms: si llegaba una actualización asíncrona del
-  // historial, autenticación o guardado previo, el render reactivo restauraba
-  // el borrador anterior y aparentaba una recarga de página.
-  // El valor queda protegido sin provocar el repintado reactivo completo. El
-  // DOM nativo conserva así una respuesta fluida incluso con historiales grandes.
-  handleDraftInput(student, { notify: false, renderMeta: false });
+  handleDraftInput(student, { notify: false, renderMeta: false, captureDiagnosis: false });
+  scheduleDraftMetaRender(student);
+}
 
+function captureDiagnosisInput(student, input) {
+  const { diagnosisStudent: studentId, diagnosisField: field } = input.dataset;
+  if (!studentId || !DIAGNOSIS_FIELDS.some(([key]) => key === field)) return;
+
+  // Cada campo guarda su valor en memoria. La comprobación de historial y la
+  // normalización del diagnóstico completo se hacen al guardar la bitácora.
+  const diagnoses = getCurrentDraft()?.initialDiagnoses || {};
+  updateDraft({
+    initialDiagnoses: {
+      ...diagnoses,
+      [studentId]: {
+        ...diagnoses[studentId],
+        schemaVersion: 1,
+        studentId,
+        [field]: input.value,
+      },
+    },
+  }, { notify: false });
+  lastSaveNotice = "";
+  scheduleDraftMetaRender(student);
+}
+
+function scheduleDraftMetaRender(student) {
+  clearTimeout(draftInputDebounceTimer);
   draftInputDebounceTimer = setTimeout(() => {
-    renderDraftMetaBlock(student);
     draftInputDebounceTimer = null;
+    renderDraftMetaBlock(student);
   }, DRAFT_INPUT_DEBOUNCE_MS);
 }
 
@@ -1312,7 +1644,8 @@ function renderHistoryBlock(student, state = getState(), config = CONFIG) {
 
   const hasActiveProcess =
     !showAllHistoryProcesses && Boolean(toStringSafe(currentEditorProcessKey));
-  const totalForStudent = getRawBitacorasFromState(student).length;
+  const rawItems = getRawBitacorasFromState(student);
+  const totalForStudent = rawItems.length;
 
   // Mantener el titulo del historial sincronizado con el proceso activo.
   const historyTitle = viewRoot?.querySelector("#bitacoras-history-title");
@@ -1327,7 +1660,7 @@ function renderHistoryBlock(student, state = getState(), config = CONFIG) {
   }
 
   historyContainer.innerHTML = renderBitacorasHistory(
-    getBitacorasFromState(student),
+    getBitacorasFromState(student, rawItems),
     Boolean(state?.bitacoras?.loading),
     config,
     true,
@@ -1352,7 +1685,7 @@ function handleModeChange(student, mode) {
     draft: currentDraft,
     student,
     mode: safeMode,
-    allStudents: getAllStudentsFromState(getState()),
+    allStudents: getAllStudents(),
   });
 
   updateDraft(nextDraft);
@@ -1362,16 +1695,34 @@ function handleModeChange(student, mode) {
   renderDraftMetaBlock(student);
 }
 
+function renderAttachmentPickers() {
+  return [
+    '<fieldset class="field"><legend class="field__label">Adjuntar evidencias</legend>',
+    '<div class="editor-form-grid editor-form-grid--2">',
+    '<label class="field"><span class="field__label">Fotos de la galería</span><input id="bitacora-fotos" class="field__input" type="file" accept="image/*" multiple></label>',
+    '<label class="field"><span class="field__label">Videos de la galería</span><input id="bitacora-videos" class="field__input" type="file" accept="video/*" multiple></label>',
+    '<label class="field"><span class="field__label">Explorar archivos y carpetas</span><input id="bitacora-archivos" class="field__input" type="file" accept="image/*,video/*,application/pdf,audio/*" multiple><small class="field__hint">Abre una carpeta del dispositivo y selecciona los archivos que quieres adjuntar.</small></label>',
+    '</div></fieldset>',
+  ].join("");
+}
+
 function handleFilesChange(event, student, kind = "support") {
-  const files = Array.from(event?.target?.files || []);
+  const input = event?.target;
+  const picked = Array.from(input?.files || []);
+  if (!picked.length) return;
+  input.value = "";
+
   const studentRef = getStudentIdentity(student);
-
-  setUploadQueue(files);
-
   const currentDraft = getDraftForContext(student);
-  const existingFiles = Array.isArray(currentDraft.archivos)
-    ? currentDraft.archivos.filter((file) => (file.kind || "support") !== kind)
-    : [];
+  const existingFiles = Array.isArray(currentDraft.archivos) ? currentDraft.archivos : [];
+  const attachments = [...existingFiles];
+  for (const file of picked) {
+    if (attachments.some(item => item.sourceFile && item.name === file.name
+      && item.size === file.size && item.lastModified === file.lastModified)) continue;
+    const fileKind = kind === "video" || file.type.startsWith("video/") ? "video" : "support";
+    attachments.push(mapFileToDraftItem(file, fileKind));
+  }
+  setUploadQueue(attachments.map(item => item.sourceFile).filter(Boolean));
 
   // Abrir una bitácora no debe repintar todo el historial antes de mostrar el
   // formulario. Este flujo ya actualiza solamente los bloques necesarios.
@@ -1379,7 +1730,7 @@ function handleFilesChange(event, student, kind = "support") {
     ...currentDraft,
     studentId: studentRef,
     studentKey: student.studentKey || studentRef,
-    archivos: [...existingFiles, ...files.map((file) => mapFileToDraftItem(file, kind))],
+    archivos: attachments,
   });
 
   renderFilesPreviewBlock(student);
@@ -1541,30 +1892,38 @@ function removeDraftFile(index, student) {
   renderDraftMetaBlock(student);
 }
 
-function refillFormIfNeeded(student) {
+function refillFormIfNeeded(student, { renderOverrides = true } = {}) {
+  renderDiagnosisForm(student);
   const draft = getDraftForContext(student);
   const structured = getStructuredDraftFields(draft, student);
 
   syncInputValue("#bitacora-fecha", normalizeLocalDateInput(draft.fechaClase) || getTodayDate());
-  syncInputValue("#bitacora-hora", normalizeClassTime(draft.horaClase));
+  const horaControl = viewRoot.querySelector("[data-class-time]");
+  if (horaControl && !horaControl.contains(document.activeElement)) {
+    syncClassTimeControls(horaControl, normalizeClassTime(draft.horaClase));
+  }
   syncInputValue("#bitacora-titulo", draft.titulo || buildAutoTitle(student, draft.fechaClase, draft));
   syncTextareaValue("#bitacora-tareas", structured.tareas || "");
+  syncTextareaValue("#bitacora-process-samples", draft.processSamplesInput ?? formatProcessSamples(draft.metadata?.processSamples));
   syncTextareaValue("#bitacora-contenido", draft.contenido || "");
   // El texto pendiente no debe desaparecer si llega una actualización
   // reactiva mientras el docente todavía no ha pulsado "Agregar".
   syncInputValue("#bitacora-docentes-input", draft.pendingDocenteInput || "");
-  syncInputValue("#bitacora-etiquetas-input", "");
-  syncInputValue("#bitacora-componente-corporal-input", "");
-  syncInputValue("#bitacora-componente-tecnico-input", "");
-  syncInputValue("#bitacora-componente-teorico-input", "");
-  syncInputValue("#bitacora-componente-obras-input", "");
+  if (renderOverrides) {
+    syncInputValue("#bitacora-etiquetas-input", "");
+    syncInputValue("#bitacora-componente-corporal-input", "");
+    syncInputValue("#bitacora-componente-tecnico-input", "");
+    syncInputValue("#bitacora-componente-teorico-input", "");
+    syncInputValue("#bitacora-componente-obras-input", "");
+  }
   renderMultiValueSelection("docentes", getDraftTeachers(draft, structured, student));
   renderMultiValueSelection("etiquetas", draft.etiquetas || []);
   renderMultiValueSelection("componenteCorporal", structured.componenteCorporal || []);
   renderMultiValueSelection("componenteTecnico", structured.componenteTecnico || []);
   renderMultiValueSelection("componenteTeorico", structured.componenteTeorico || []);
   renderMultiValueSelection("componenteObras", structured.componenteObras || []);
-  renderStudentOverridesBlock(student);
+  renderRepertoireChoices(student);
+  if (renderOverrides) renderStudentOverridesBlock(student);
 }
 
 function refillFormFromDraft(student) {
@@ -1639,21 +1998,33 @@ function startEditMultiValueChip(key, value, student) {
 
 function addMultiValueSelection(key, rawValue, student) {
   const input = viewRoot?.querySelector(`[data-multi-input="${key}"]`);
-  const valuesToAdd = normalizeListValues(rawValue);
+  const options = isResourceComponent(key) ? getMultiFieldOptions(key, input) : [];
+  const valuesToAdd = normalizeListValues(rawValue).map(value =>
+    [...getMultiValueSelection(key), ...options].find(option => activityCatalogKey(option) === activityCatalogKey(value)) || value);
   if (!valuesToAdd.length) return;
 
   if (key === "docentes") docentesTouched = true;
 
+  const previousValues = getMultiValueSelection(key);
   const nextValues = key === "docentes"
     ? normalizeTeacherValues([
-        ...getMultiValueSelection(key),
+        ...previousValues,
         ...valuesToAdd,
       ], { splitCommas: true })
     : normalizeListValues([
-        ...getMultiValueSelection(key),
+        ...previousValues,
         ...valuesToAdd,
       ]);
 
+  if (isResourceComponent(key) && cachedCatalogs.autoRecursos?.length) {
+    const draft = getCurrentDraft();
+    const links = draft?.metadata?.activityResources || [];
+    const added = nextValues.filter(value => !previousValues.includes(value));
+    const nextLinks = addAutomaticResources(links, cachedCatalogs.autoRecursos, key, added);
+    if (nextLinks !== links) {
+      updateDraft({ metadata: { ...draft?.metadata, activityResources: nextLinks } }, { notify: false });
+    }
+  }
   renderMultiValueSelection(key, nextValues);
   if (input) input.value = "";
   rememberPickerValues(key, valuesToAdd);
@@ -1708,6 +2079,9 @@ function inferCategoriesFromActivities(values = [], sourceKey = "") {
   normalizeListValues(values).forEach((value) => {
     const normalizedValue = normalizeText(value);
     const lowerValue = normalizedValue.toLowerCase();
+    if (isUltimateRealisticRock(value)) {
+      matches.push(resolveCategoryLabel(categories, ["Grooves", "Groove"]));
+    }
     const matchedCategory = categories.find((category) => {
       const normalizedCategory = normalizeText(category);
       return (
@@ -1786,20 +2160,20 @@ function renderPickerOptionsForInput(key, input) {
   const optionsContainer = viewRoot?.querySelector(`[data-picker-options="${key}"]`);
   if (!optionsContainer || !input) return;
 
-  const query = normalizeText(input.value);
+  const label = input.value.trim();
+  const query = activityCatalogKey(label);
   const options = getMultiFieldOptions(key, input);
-  // Lista completa (ya viene con los mas usados arriba); el filtro del input
-  // es la forma de acotarla.
-  const filtered = options.filter(
-    (option) => !query || normalizeText(option).includes(query)
-  );
+  const selected = getMultiValueSelection(key);
+  const match = [...options, ...selected].find(option => activityCatalogKey(option) === query);
+  const filtered = options.filter(option => !query || activityCatalogKey(option).includes(query) ||
+    (isResourceComponent(key) && similarActivity(option, query)));
 
   optionsContainer.innerHTML = renderMultiPickerOptions(
-    key,
-    filtered,
-    getMultiValueSelection(key),
-    getPendingPickerValues(key)
+    key, filtered, selected, getPendingPickerValues(key)
   );
+  if (isResourceComponent(key) && query && match) {
+    optionsContainer.insertAdjacentHTML("afterbegin", '<p class="activity-suggestion-status">Esta actividad ya existe.</p>');
+  }
   togglePickerPanel(key, true);
 }
 
@@ -1981,6 +2355,10 @@ function prepareBitacoraForEditing(student, bitacoraId, sourceOverride = null) {
       nextStudentIds
     ),
     processKey: normalized.processKey || normalized.process?.processKey || "",
+    metadata: normalized.metadata || {},
+    processSamplesInput: null,
+    initialDiagnosis: normalized.metadata?.initialDiagnosis || null,
+    initialDiagnoses: normalized.metadata?.initialDiagnoses || (normalized.metadata?.initialDiagnosis ? { [normalized.metadata.initialDiagnosis.studentId]: normalized.metadata.initialDiagnosis } : {}),
     editingBitacoraId: safeBitacoraId,
     pendingDocenteInput: "",
   }, { notify: false });
@@ -2057,29 +2435,69 @@ async function handleDeleteBitacora(student, bitacoraId) {
 }
 
 async function handleSubmit(student) {
+  viewRoot?.querySelector("#bitacora-save-error")?.remove();
+
   clearAppError();
   if (getState()?.app?.saving) return;
 
   const access = resolveUserAccess(getState()?.auth?.user);
 
   if (!access.canEditBitacoras) {
-    setAppError("Tu cuenta no tiene permisos para editar bitacoras.");
+    showBitacoraSaveError("Tu cuenta no tiene permisos para editar bitacoras.");
     return;
   }
 
   const studentRef = getStudentIdentity(student);
   if (!studentRef) {
-    setAppError("No hay estudiante seleccionado.");
+    showBitacoraSaveError("No hay estudiante seleccionado.");
     setCurrentView(CONFIG.routes.search);
     goToSearch();
     return;
   }
 
+  if (getState()?.bitacoras?.loading) {
+    showBitacoraSaveError("Espera a que termine de cargar el historial del estudiante.");
+    return;
+  }
+  try {
+    await ensureDiagnosisHistories(student);
+    renderDiagnosisForm(student);
+  } catch (error) {
+    showBitacoraSaveError("No se pudo comprobar el historial para el diagnóstico. Intenta guardar de nuevo.");
+    return;
+  }
+  const typedWork = viewRoot?.querySelector('[data-multi-input="componenteObras"]')?.value?.trim();
+  if (typedWork) addMultiValueSelection("componenteObras", typedWork, student);
   let draft = updateDraftFromForm(student);
+  if (diagnosisStudents(student).some(ref => diagnosisNeededFor(ref, student) && DIAGNOSIS_FIELDS.some(([key]) => !draft.initialDiagnoses?.[ref.id]?.[key]?.trim()))) {
+    showBitacoraSaveError("Completa el diagnóstico inicial y el registro de la clase antes de guardar. Si algo aún no se ha observado, escribe Por explorar.");
+    viewRoot?.querySelector("[data-diagnosis-field]")?.focus();
+    return;
+  }
+  const fields = parseStructuredContent(draft.contenido || "");
+  const components = ["componenteCorporal", "componenteTecnico", "componenteTeorico", "componenteObras"];
+  const groove = resolveCategoryLabel(getCatalogOptions(cachedCatalogs.categorias), ["Grooves", "Groove"]);
+  const applyRock = (entry, links) => {
+    const matches = components.map(key => [key, (entry[key] || []).filter(isUltimateRealisticRock)]);
+    if (!matches.some(([, values]) => values.length)) return null;
+    return matches.reduce((result, [key, values]) => addAutomaticResources(result, cachedCatalogs.autoRecursos, key, values), links || []);
+  };
+  const sharedRock = applyRock(fields, draft.metadata?.activityResources);
+  let hasRock = Boolean(sharedRock);
+  const overrides = Object.fromEntries(Object.entries(draft.studentOverrides || {}).map(([id, entry]) => {
+    const links = entry.enabled ? applyRock(entry, entry.activityResources) : null;
+    if (!links) return [id, entry];
+    hasRock = true;
+    return [id, { ...entry, activityResources: links, etiquetas: normalizeListValues([...(entry.etiquetas || []), groove]) }];
+  }));
+  if (hasRock) {
+    draft = { ...draft, etiquetas: normalizeListValues([...(draft.etiquetas || []), groove]),
+      metadata: { ...draft.metadata, ...(sharedRock ? { activityResources: sharedRock } : {}) }, studentOverrides: overrides };
+  }
   const validation = validateDraft(draft, student);
 
   if (!validation.valid) {
-    setAppError(validation.message);
+    showBitacoraSaveError(validation.message);
     return;
   }
 
@@ -2113,6 +2531,7 @@ async function handleSubmit(student) {
       }
     }
 
+    if (!editingBitacoraId) draft = await confirmRepertoireOnCreate(draft, student);
     const isUpdating = Boolean(editingBitacoraId);
     if (loadingToastId) {
       updateToast(loadingToastId, {
@@ -2139,12 +2558,14 @@ async function handleSubmit(student) {
       editingBitacoraId,
     };
     const payload = buildBitacoraPayload(student, draft);
+    const waitForRepertoireSync = Object.keys(payload.metadata?.repertoireSelections || {}).length > 0;
     const saved = editingBitacoraId
       ? await updateBitacora(editingBitacoraId, payload, {
           fullPayload: true,
           expectedUpdatedAt: editingExpectedUpdatedAt,
+          waitForRepertoireSync,
         })
-      : await createBitacora(payload);
+      : await createBitacora(payload, { waitForRepertoireSync });
     // La hora es la llave de conciliación. Tras guardar, se lee el documento
     // real para no mostrar un éxito si el navegador conservó un módulo viejo
     // o Firebase no devolvió el valor escrito.
@@ -2152,6 +2573,7 @@ async function handleSubmit(student) {
     // una lectura adicional de Firebase, especialmente costosa en registros
     // grupales, y usamos la respuesta de la escritura confirmada.
     const normalized = normalizeCreatedBitacora(saved, payload);
+    for (const id of payload.studentIds || []) diagnosisHistories.set(id, [normalized]);
 
     const relatedStudentIds = Array.isArray(normalized.studentIds)
       ? normalized.studentIds
@@ -2182,7 +2604,6 @@ async function handleSubmit(student) {
     renderFilesPreviewBlock(student);
     renderDraftMetaBlock(student);
     syncModeInputs();
-    clearUploads();
 
     if (loadingToastId) {
       resolveLoadingToast(loadingToastId, {
@@ -2203,7 +2624,7 @@ async function handleSubmit(student) {
   } catch (error) {
     lastSaveNotice = "";
     console.error("Error guardando bitacora:", error);
-    setAppError(
+    showBitacoraSaveError(
       error?.message ||
         CONFIG?.text?.saveError ||
         "No se pudo guardar la bitacora."
@@ -3007,6 +3428,7 @@ function buildBitacoraPayload(student, draft) {
     tags: normalizeTags(draft.etiquetas),
     fechaClase: normalizeLocalDateInput(draft.fechaClase) || getTodayDate(),
     horaClase: normalizeClassTime(draft.horaClase),
+    ...pendingClassPayload(draft, studentIds),
     docentes: selectedTeachers,
     docente: selectedTeacher,
     attachments: normalizeFiles(draft.archivos),
@@ -3039,14 +3461,39 @@ function buildBitacoraPayload(student, draft) {
         student.area
       ),
     },
+    metadata: { ...(draft.metadata || {}), repertoireSelections: selectedRepertoireWorks(draft, studentIds), ...(draft.processSamplesInput == null ? {} : { processSamples: parseProcessSamples(draft.processSamplesInput) }), activityResources: (draft.metadata?.activityResources || []).filter(link => parseStructuredContent(draft.contenido || "")[link.component]?.includes(link.activity)), initialDiagnosis: draft.initialDiagnoses?.[studentRef] || draft.initialDiagnosis || null, initialDiagnoses: draft.initialDiagnoses || {} },
     author: buildAuthorFromState(),
     createdAt: new Date().toISOString(),
   });
 }
 
+
+function showBitacoraSaveError(message) {
+  setAppError(message);
+  const form = viewRoot?.querySelector("#bitacora-form");
+  if (!form) return;
+  let alert = form.querySelector("#bitacora-save-error");
+  if (!alert) {
+    alert = document.createElement("div");
+    alert.id = "bitacora-save-error";
+    alert.setAttribute("role", "alert");
+    alert.setAttribute("tabindex", "-1");
+    alert.style.cssText = "padding:1rem;margin:1rem 0;border:1px solid #d14b63;border-radius:12px;background:#fff0f3;color:#84283b;font-weight:600;line-height:1.5";
+    const submit = form.querySelector('button[type="submit"]');
+    (submit?.parentElement || form).prepend(alert);
+  }
+  alert.textContent = "No se guardó la bitácora. " + message;
+  alert.scrollIntoView({ behavior: "smooth", block: "center" });
+  alert.focus({ preventScroll: true });
+}
+
 function validateDraft(draft, student) {
   if (!draft) {
     return { valid: false, message: "No hay informacion para guardar." };
+  }
+
+  if (draft.processSamplesInput != null && !parseProcessSamples(draft.processSamplesInput)) {
+    return { valid: false, message: "Revisa las muestras de proceso. Usa hasta 10 enlaces HTTPS válidos y títulos de máximo 120 caracteres." };
   }
 
   if (!String(draft.fechaClase || "").trim()) {
@@ -3059,6 +3506,10 @@ function validateDraft(draft, student) {
 
   if (!String(draft.contenido || "").trim()) {
     return { valid: false, message: "La bitacora no puede quedar vacia." };
+  }
+
+  if (!hasRequiredComponent(draft.contenido, draft.studentOverrides)) {
+    return { valid: false, message: requiredComponentMessage };
   }
 
   const maxLength = CONFIG?.limits?.maxBitacoraLength || 8000;
@@ -3074,7 +3525,7 @@ function validateDraft(draft, student) {
     const selectedStudents = getSelectedStudentsForDraft(
       draft,
       student,
-      getAllStudentsFromState(getState())
+      getAllStudents()
     );
 
     if (selectedStudents.length < 2) {
@@ -3161,7 +3612,7 @@ function updateDraftFromForm(student, options = {}) {
   // cada pulsación; el estudiante activo basta para reconstruir el draft.
   const allStudents =
     requestedMode === CONFIG.modes.group || existingDraft.mode === CONFIG.modes.group
-      ? getAllStudents()
+      ? getDraftStudentRecords(existingDraft, student)
       : [student];
 
   const selectedStudentsForRequestedMode = getSelectedStudentsForDraft(
@@ -3241,6 +3692,10 @@ function updateDraftFromForm(student, options = {}) {
     pendingDocenteInput,
     etiquetas: getMultiValueSelection("etiquetas"),
     contenido: nextContenido,
+    processSamplesInput: viewRoot?.querySelector("#bitacora-process-samples")?.value ?? existingDraft.processSamplesInput,
+    initialDiagnoses: options.captureDiagnosis === false
+      ? existingDraft.initialDiagnoses
+      : readDiagnosisForm(student, existingDraft),
     archivos: Array.isArray(existingDraft.archivos)
       ? existingDraft.archivos
       : [],
@@ -3302,7 +3757,7 @@ function getDraftForContext(student) {
       mode: normalizedMode,
     },
     student,
-    normalizedMode === CONFIG.modes.group ? getAllStudents() : [student]
+    normalizedMode === CONFIG.modes.group ? getDraftStudentRecords(draft, student) : [student]
   );
 
   return {
@@ -3345,11 +3800,10 @@ function getDraftForContext(student) {
 }
 
 function getInitialGroupRefsFromSelection() {
-  const state = getState();
-  const selectedIds = normalizeStudentIds(state?.search?.selectedStudentIds || []);
+  const selectedIds = normalizeStudentIds(getSelectedStudentIds());
   if (!selectedIds.length) return [];
 
-  const allStudents = getAllStudentsFromState(state);
+  const allStudents = selectedIds.map(getCachedStudentById).filter(Boolean);
   return selectedIds
     .filter((id) => !isGroupPlaceholderId(id))
     .map((id) => {
@@ -3384,7 +3838,7 @@ function createDefaultDraft(studentRef, student, mode = CONFIG.modes.individual)
         },
       ];
   // En grupal, si no hay docente en el proceso/estudiante base, usar el del usuario en sesion.
-  const sessionUser = getState()?.auth?.user || null;
+  const sessionUser = getSlice("auth")?.user || null;
   const sessionTeacher =
     normalizedMode === CONFIG.modes.group
       ? firstNonEmpty(sessionUser?.name, sessionUser?.displayName)
@@ -3534,7 +3988,7 @@ function renderDraftMetaBlock(student) {
   container.innerHTML = renderDraftMeta(
     draft,
     student,
-    getAllStudents()
+    getDraftStudentRecords(draft, student)
   );
 }
 
@@ -3844,7 +4298,10 @@ function renderBitacoraCard(item, index = 0, total = 0) {
       }
 
       <div class="bitacora-card__content">
+        ${renderDiagnosis(item.metadata?.initialDiagnoses?.[currentEditorStudentKey] || diagnosisForStudent(item.metadata?.initialDiagnosis, currentEditorStudentKey), escapeHtml)}
         ${renderBitacoraStructuredSections(structuredContent)}
+        ${renderTeacherActivityResources(item.metadata?.activityResources)}
+        ${renderProcessSamples(item.metadata?.processSamples, escapeHtml)}
       </div>
 
       ${
@@ -3917,10 +4374,11 @@ function renderBitacoraCard(item, index = 0, total = 0) {
 
 function renderGroupSelectionBlocks(student) {
   const draft = getDraftForContext(student);
-  const allStudents = getAllStudentsFromState(getState());
+  const searchValue = viewRoot?.querySelector("#group-students-search")?.value || "";
+  const allStudents = normalizeText(searchValue).trim().length >= 2
+    ? getAllStudents()
+    : getDraftStudentRecords(draft, student);
   const selected = getSelectedStudentsForDraft(draft, student, allStudents);
-  const searchValue =
-    viewRoot?.querySelector("#group-students-search")?.value || "";
 
   const selectedContainer = viewRoot?.querySelector("#group-selected-students");
   const resultsContainer = viewRoot?.querySelector("#group-students-results");
@@ -3942,6 +4400,8 @@ function renderGroupSelectionBlocks(student) {
   }
 
   renderStudentOverridesBlock(student);
+  renderDiagnosisForm(student);
+  renderRepertoireChoices(student);
   toggleGroupModeBlock(draft.mode === CONFIG.modes.group);
 }
 
@@ -3950,7 +4410,7 @@ function renderGroupSearchResults(student) {
   if (!resultsContainer) return;
 
   const draft = getDraftForContext(student);
-  const allStudents = getAllStudentsFromState(getState());
+  const allStudents = getAllStudents();
   const selected = getSelectedStudentsForDraft(draft, student, allStudents);
   const searchValue = viewRoot?.querySelector("#group-students-search")?.value || "";
 
@@ -3970,7 +4430,7 @@ function renderStudentOverridesBlock(student, { force = false } = {}) {
   const selectedStudents = getSelectedStudentsForDraft(
     draft,
     student,
-    getAllStudentsFromState(getState())
+    getDraftStudentRecords(draft, student)
   );
 
   container.innerHTML = renderStudentOverridesEditor(
@@ -4302,7 +4762,7 @@ function getProcessLabelForStudentOverride(item = {}, studentId = "", processKey
   const safeProcessKey = toStringSafe(processKey);
   if (!safeProcessKey) return "";
 
-  const allStudents = getAllStudentsFromState(getState());
+  const allStudents = getAllStudents();
   const student = findStudentById(allStudents, studentId);
   const process = student ? resolveStudentProcess(student, safeProcessKey) : null;
   return (
@@ -4417,7 +4877,7 @@ async function addStudentToGroupDraft(primaryStudent, studentId) {
     console.warn("No se pudo resolver proceso del integrante:", safeStudentId, error);
   }
 
-  const allStudents = getAllStudentsFromState(getState());
+  const allStudents = getAllStudents();
   const currentDraft = getDraftForContext(primaryStudent);
   const selected = getSelectedStudentsForDraft(currentDraft, primaryStudent, allStudents);
   const exists = selected.some((item) => item.id === safeStudentId);
@@ -4458,7 +4918,7 @@ function removeStudentFromGroupDraft(primaryStudent, studentId) {
   const primaryId = getStudentIdentity(primaryStudent);
   if (safeStudentId === primaryId) return;
 
-  const allStudents = getAllStudentsFromState(getState());
+  const allStudents = getAllStudents();
   const currentDraft = getDraftForContext(primaryStudent);
   const selected = getSelectedStudentsForDraft(currentDraft, primaryStudent, allStudents);
 
@@ -4522,6 +4982,16 @@ function syncModeInputs() {
   });
 
   toggleGroupModeBlock(draftMode === CONFIG.modes.group);
+}
+
+function getDraftStudentRecords(draft, primaryStudent) {
+  const ids = normalizeStudentIds([
+    ...(draft?.studentIds || []),
+    ...(draft?.studentRefs || []).map((item) => item.id),
+    getStudentIdentity(primaryStudent),
+  ]);
+  return ids.map((id) => getCachedStudentById(id) ||
+    (id === getStudentIdentity(primaryStudent) ? primaryStudent : null)).filter(Boolean);
 }
 
 function getSelectedStudentsForDraft(draft, primaryStudent, allStudents = []) {
@@ -4664,13 +5134,12 @@ function getRawBitacorasFromState(studentOrRef) {
   return [];
 }
 
-function getBitacorasFromState(studentOrRef) {
+function getBitacorasFromState(studentOrRef, rawItems = getRawBitacorasFromState(studentOrRef)) {
   const selectedProcess =
     studentOrRef && typeof studentOrRef === "object"
       ? resolveStudentProcess(studentOrRef, currentEditorProcessKey)
       : null;
 
-  const rawItems = getRawBitacorasFromState(studentOrRef);
   if (showAllHistoryProcesses || !toStringSafe(currentEditorProcessKey)) {
     return rawItems;
   }
@@ -5107,6 +5576,15 @@ function buildMusicalaEditorMarkup({
           <button type="button" class="btn btn--secondary" id="editor-open-profile-btn">
             Ver perfil
           </button>
+          ${!isBlankGroup && isAuthenticated ? `
+            <details class="editor-process-tools" data-editor-process-tools>
+              <summary class="btn btn--ghost">Actualizar proceso</summary>
+              <div class="editor-process-tools__links">
+                <button type="button" class="btn btn--ghost btn--sm" data-editor-process-section="objectives">Objetivos</button>
+                <button type="button" class="btn btn--ghost btn--sm" data-editor-process-section="samples">Muestras de proceso</button>
+                <button type="button" class="btn btn--ghost btn--sm" data-editor-process-section="repertoire">Repertorio</button>
+              </div>
+            </details>` : ""}
         </div>
       </header>
 
@@ -5129,6 +5607,7 @@ function buildMusicalaEditorMarkup({
             </header>
 
             <form id="bitacora-form" class="bitacora-form" novalidate>
+              <div id="initial-diagnosis-form"></div>
               <fieldset class="field field--radio-group editor-mode-strip">
                 <legend class="field__label">Tipo de registro</legend>
                 ${
@@ -5192,16 +5671,7 @@ function buildMusicalaEditorMarkup({
                     value="${escapeHtml(draft.fechaClase || getTodayDate())}"
                   />
                 </label>
-                <div class="field">
-                  <span class="field__label">Hora de clase</span>
-                  <input
-                    id="bitacora-hora"
-                    name="horaClase"
-                    type="time"
-                    class="field__input"
-                    value="${escapeHtml(normalizeClassTime(draft.horaClase))}"
-                  />
-                </div>
+                ${renderClassTime(draft.horaClase)}
 
                 ${renderMultiValueField({
                   key: "docentes",
@@ -5328,32 +5798,12 @@ function buildMusicalaEditorMarkup({
                 })}
               </div>
 
-              <div class="editor-form-grid editor-form-grid--2">
-                <label class="field">
-                  <span class="field__label">Fotos, imágenes, documentos y audios (opcional)</span>
-                  <input
-                    id="bitacora-archivos"
-                    name="archivos"
-                    type="file"
-                    class="field__input"
-                    multiple
-                    accept="image/*,application/pdf,audio/*"
-                  />
-                  <small class="field__hint">Aquí puedes subir fotos, imágenes, archivos PDF o audios que ya tengas guardados.</small>
-                </label>
-                <label class="field">
-                  <span class="field__label">Videos (opcional)</span>
-                  <input
-                    id="bitacora-videos"
-                    name="videos"
-                    type="file"
-                    class="field__input"
-                    multiple
-                    accept="video/*"
-                  />
-                  <small class="field__hint">Aquí puedes subir videos desde tu celular o computador.</small>
-                </label>
-              </div>
+              <details class="card collapsible-card" data-bitacora-repertoire-choice hidden>
+                <summary>Elegir qué obras agregar al repertorio</summary>
+                <div data-bitacora-repertoire-choices></div>
+              </details>
+
+              ${renderAttachmentPickers()}
 
               <section class="audio-recorder" aria-labelledby="audio-recorder-title">
                 <div>
@@ -5679,7 +6129,7 @@ function uniqueByNormalized(values = []) {
 // localStorage con el uid/email del usuario autenticado, para que en equipos
 // compartidos cada docente vea arriba sus propios items frecuentes.
 function getRecentPickersStorageKey() {
-  const user = getState()?.auth?.user || null;
+  const user = getSlice("auth")?.user || null;
   const owner = toStringSafe(user?.uid || user?.email).toLowerCase();
   return owner ? `${RECENT_PICKERS_KEY}__${owner}` : RECENT_PICKERS_KEY;
 }
@@ -5861,6 +6311,10 @@ function renderMultiValueField({
               </div>
             `
         }
+        ${isResourceComponent(key) ? `<div class="multi-value-suggestion">
+          <button type="button" class="btn btn--ghost btn--sm" data-suggest-activity="${escapeHtml(key)}">Sugerir actividad</button>
+          <small class="activity-suggestion-status" role="status" data-activity-suggestion-status></small>
+        </div>` : ""}
         <div class="multi-value-search ${selectedValues.length > MULTI_CHIP_SEARCH_THRESHOLD ? "" : "is-hidden"}" data-chip-search-wrap="${escapeHtml(key)}">
           <input
             type="text"
@@ -5876,6 +6330,18 @@ function renderMultiValueField({
       ${usesNativeDatalist ? renderDatalist(listId, prioritizedOptions) : ""}
     </section>
   `;
+}
+
+function activityCatalogKey(value) {
+  return String(value || "").normalize("NFD").replace(/\p{M}/gu, "")
+    .toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+}
+
+function similarActivity(option, query) {
+  const a = new Set(activityCatalogKey(option).split(" ").filter(word => word.length > 2));
+  const b = new Set(query.split(" ").filter(word => word.length > 2));
+  const common = [...b].filter(word => a.has(word)).length;
+  return common >= 2 && common / Math.max(a.size, b.size) >= 0.6;
 }
 
 function renderMultiPickerOptions(key, options = [], selectedValues = [], pendingValues = []) {
@@ -5937,6 +6403,7 @@ function renderMultiValueChips(key, values = []) {
       (value) => `
         <span class="multi-value-chip" data-multi-item="${escapeHtml(value)}" title="${escapeHtml(value)}">
           <span class="multi-value-chip__text">${escapeHtml(value)}</span>
+          ${isResourceComponent(key) ? `<button type="button" class="multi-value-chip__edit" data-resource-component="${escapeHtml(key)}" data-resource-activity="${escapeHtml(value)}">${activityResource(getCurrentDraft()?.metadata?.activityResources, key, value) ? `📎 ${escapeHtml(activityResource(getCurrentDraft()?.metadata?.activityResources, key, value).title)} · Cambiar` : "+ Vincular recurso"}</button>` : ""}
           <button
             type="button"
             class="multi-value-chip__edit"
@@ -6085,11 +6552,14 @@ function renderStudentOverrideField(
         <input
           type="text"
           class="field__input"
+          enterkeyhint="done"
+          aria-label="${escapeHtml(label)}"
           data-override-input="${escapeHtml(inputKey)}"
           data-override-options="${escapeHtml(JSON.stringify(prioritizedOptions))}"
           placeholder="${escapeHtml(placeholder)}"
           autocomplete="off"
           />
+          ${key === "componenteObras" ? '<button type="button" class="btn btn--primary btn--sm" data-override-add-work>Agregar obra</button>' : ""}
           <button type="button" class="btn btn--ghost btn--sm" data-override-picker-toggle="${escapeHtml(inputKey)}">Opciones</button>
         </div>
         <div class="multi-picker-panel" data-override-picker-panel="${escapeHtml(inputKey)}">
@@ -6120,7 +6590,10 @@ function renderOverridePickerOptions(inputKey, options = [], selectedValues = []
   const items = normalizeListValues(options);
 
   if (!items.length) {
-    return `<p class="multi-picker-empty">No hay opciones en el catalogo. Puedes escribir un valor y agregarlo con Enter.</p>`;
+    const action = inputKey.endsWith(":componenteObras")
+      ? "Escribe el título y toca Agregar obra."
+      : "Puedes escribir un valor y agregarlo con Enter.";
+    return `<p class="multi-picker-empty">No hay coincidencias en el catálogo. ${action}</p>`;
   }
 
   const visibleItems = items.slice(0, PICKER_RENDER_LIMIT);
@@ -6394,6 +6867,41 @@ function matchesAreaCatalogKey(name, areaKeys = []) {
       areaKey.includes(normalizedName) ||
       normalizedName.includes(areaKey);
   });
+}
+
+function classTimeParts(value) {
+  if (!value) return ["", "00", ""];
+  const [hora, minutos] = value.split(":");
+  return [String(Number(hora) % 12 || 12), minutos, Number(hora) < 12 ? "am" : "pm"];
+}
+
+function syncClassTimeControls(control, value) {
+  control.querySelector("#bitacora-hora").value = value;
+  const parts = classTimeParts(value);
+  control.querySelectorAll("select").forEach((select, index) => {
+    select.value = parts[index];
+    select.setCustomValidity("");
+  });
+}
+
+function renderClassTime(value) {
+  const time = normalizeClassTime(value);
+  const [hora, minutos, periodo] = classTimeParts(time);
+  const options = (items, selected) => items.map(([key, label]) =>
+    `<option value="${key}"${key === selected ? " selected" : ""}>${label}</option>`).join("");
+  const hours = Array.from({ length: 12 }, (_, i) => [String(i + 1), String(i + 1)]);
+  const minutes = Array.from({ length: 60 }, (_, i) => String(i).padStart(2, "0")).map((item) => [item, item]);
+  return `
+    <fieldset class="field class-time" data-class-time>
+      <legend class="field__label">Hora de clase</legend>
+      <input id="bitacora-hora" name="horaClase" type="hidden" value="${time}" />
+      <div class="class-time__parts">
+        <label><span>Hora</span><select class="field__input"><option value="">—</option>${options(hours, hora)}</select></label>
+        <label><span>Minutos</span><select class="field__input">${options(minutes, minutos)}</select></label>
+        <label><span>Período</span><select class="field__input"><option value="">—</option>${options([["am", "a. m."], ["pm", "p. m."]], periodo)}</select></label>
+      </div>
+      <button type="button" class="btn btn--ghost btn--sm class-time__clear" data-clear-class-time>Borrar hora</button>
+    </fieldset>`;
 }
 
 function normalizeClassTime(value) {
@@ -6695,4 +7203,147 @@ function cleanupView() {
   currentEditorProcessKey = "";
   currentEditingBitacoraId = "";
   currentEditingUpdatedAt = 0;
+}
+
+const diagnosisHistories = new Map();
+const diagnosisHistoryRequests = new Map();
+function diagnosisStudents(student) {
+  const draft = getDraftForContext(student);
+  return getSelectedStudentsForDraft(draft, student, getDraftStudentRecords(draft, student))
+    .filter(ref => !isGroupPlaceholderId(ref.id));
+}
+async function ensureDiagnosisHistories(student) {
+  await Promise.all(diagnosisStudents(student).map(ref => {
+    if (ref.id === getStudentIdentity(student) || diagnosisHistories.has(ref.id)) return;
+    if (!diagnosisHistoryRequests.has(ref.id)) {
+      const record = getCachedStudentById(ref.id) || ref;
+      const ids = normalizeStudentIds([ref.id, ...(record.linkedStudentIds || [])]);
+      let timeoutId;
+      const timeout = new Promise((_, reject) => {
+        timeoutId = setTimeout(() => reject(new Error("Tiempo de espera del historial agotado.")), 15000);
+      });
+      const request = Promise.race([getBitacorasByStudentIds(ids), timeout]).then(rows => {
+        diagnosisHistories.set(ref.id, rows);
+      }).finally(() => {
+        clearTimeout(timeoutId);
+        diagnosisHistoryRequests.delete(ref.id);
+      });
+      diagnosisHistoryRequests.set(ref.id, request);
+    }
+    return diagnosisHistoryRequests.get(ref.id);
+  }));
+}
+function diagnosisNeededFor(ref, student) {
+  const draft = getDraftForContext(student);
+  if (currentEditingBitacoraId) return Boolean(draft.initialDiagnoses?.[ref.id]);
+  if (getState()?.bitacoras?.loading) return false;
+  const rows = ref.id === getStudentIdentity(student) ? getRawBitacorasFromState(student) : diagnosisHistories.get(ref.id);
+  return Array.isArray(rows) && rows.length === 0;
+}
+function renderDiagnosisForm(student) {
+  const container = viewRoot?.querySelector("#initial-diagnosis-form");
+  if (!container) return;
+  const refs = diagnosisStudents(student);
+  if (refs.some(ref => ref.id !== getStudentIdentity(student) && !diagnosisHistories.has(ref.id))) {
+    ensureDiagnosisHistories(student).then(() => { if (viewRoot?.contains(container)) renderDiagnosisForm(student); })
+      .catch(() => { container.innerHTML = '<p role="alert">No se pudo comprobar el historial para el diagnóstico. Vuelve a intentar guardar.</p>'; });
+  }
+  const pending = refs.filter(ref => diagnosisNeededFor(ref, student));
+  const signature = pending.map(ref => ref.id).join("|");
+  const draft = getDraftForContext(student);
+  if (container.dataset.signature === signature) {
+    for (const input of container.querySelectorAll("[data-diagnosis-field]")) {
+      if (document.activeElement !== input) input.value = draft.initialDiagnoses?.[input.dataset.diagnosisStudent]?.[input.dataset.diagnosisField] || "";
+    }
+    return;
+  }
+  container.dataset.signature = signature;
+  container.innerHTML = pending.map(ref => `<section class="panel initial-diagnosis-form__section"><h3>Diagnóstico inicial · ${escapeHtml(ref.name || ref.id)}</h3>
+    <p>Primera bitácora del estudiante. Registra su punto de partida y completa también los campos habituales de la clase de hoy. Si ya estudiaba con nosotros, describe su situación actual. Para aspectos no observados escribe “Por explorar”.</p>
+    ${DIAGNOSIS_FIELDS.map(([key, label]) => `<label class="field"><span class="field__label">${label}</span><textarea class="field__textarea" style="min-height:88px" data-diagnosis-student="${escapeHtml(ref.id)}" data-diagnosis-field="${key}" rows="2" maxlength="2000" required>${escapeHtml(draft.initialDiagnoses?.[ref.id]?.[key] || "")}</textarea></label>`).join("")}
+    <p>Continúa con el registro habitual de la clase ↓</p></section>`).join("");
+}
+function readDiagnosisForm(student, draft) {
+  const diagnoses = currentEditingBitacoraId ? { ...(draft.initialDiagnoses || {}) } : {};
+  for (const ref of diagnosisStudents(student).filter(ref => diagnosisNeededFor(ref, student))) {
+    diagnoses[ref.id] = { schemaVersion: 1, studentId: ref.id,
+      ...Object.fromEntries(DIAGNOSIS_FIELDS.map(([key]) => [key,
+        String(viewRoot?.querySelector(`[data-diagnosis-student="${CSS.escape(ref.id)}"][data-diagnosis-field="${key}"]`)?.value ?? draft.initialDiagnoses?.[ref.id]?.[key] ?? "").trim().slice(0, 2000)])) };
+  }
+  return diagnoses;
+}
+
+// Delegation survives chip redraws; attachment changes use the existing draft pipeline.
+document.addEventListener('click', async event => {
+  const button = event.target.closest('[data-resource-component]');
+  if (!button || !viewRoot?.contains(button)) return;
+  event.preventDefault();
+  const component = button.dataset.resourceComponent;
+  const activity = button.dataset.resourceActivity;
+  const draft = getCurrentDraft();
+  const context = [draft?.studentId, draft?.fechaClase, currentEditingBitacoraId].join('|');
+  const current = activityResource(draft?.metadata?.activityResources, component, activity);
+  const choice = await pickActivityResource(activity, current);
+  if (choice === undefined) return;
+  const latest = getCurrentDraft();
+  if ([latest?.studentId, latest?.fechaClase, currentEditingBitacoraId].join('|') !== context || !getMultiValueSelection(component).includes(activity)) return;
+  updateDraft({ ...latest, metadata: { ...(latest.metadata || {}), activityResources: putActivityResource(latest.metadata?.activityResources, component, activity, choice?.resource, choice?.note) } });
+  renderMultiValueSelection(component, getMultiValueSelection(component));
+});
+
+function renderTeacherActivityResources(resources = []) {
+  return (Array.isArray(resources) ? resources : []).map(resource => `<aside class="activity-resource-summary"><strong>${escapeHtml(resource.activity || '')}</strong><p>📚 ${escapeHtml(resource.title || 'Recurso')}</p>${resource.note ? `<p>${escapeHtml(resource.note)}</p>` : ''}${(Array.isArray(resource.links) ? resource.links : []).filter(link => safeResourceUrl(link.url)).map(link => `<a href="${escapeHtml(safeResourceUrl(link.url))}" target="_blank" rel="noopener noreferrer">${escapeHtml(link.title || 'Abrir material')} ↗</a>`).join(' · ')}</aside>`).join('');
+}
+
+async function preparePendingClass(data) {
+  const students = await getStudents();
+  const normalizedName = normalizeText(data.studentName);
+  let candidates = students.filter((student) => getStudentLinkedIds(student).includes(data.studentId) || getStudentIdentity(student) === data.studentId);
+  if (!candidates.length) candidates = students.filter((student) => normalizeText(getStudentName(student)) === normalizedName);
+  if (candidates.length !== 1) throw new Error("No se pudo identificar un único estudiante para esta clase. Revisa su vínculo en Pendientes.");
+  const student = candidates[0];
+  if (!canViewStudent(getState()?.auth?.user, getStudentIdentity(student))) throw new Error("No tienes acceso al estudiante de esta clase.");
+  // Conservar un borrador con contenido antes de reemplazar su contexto.
+  const draft = getCurrentDraft();
+  const sameClass = draft?.expectedClass?.expectedDocId === data.expectedDocId;
+  if (!sameClass && (draft?.contenido || draft?.titulo) &&
+      !window.confirm("Hay un borrador abierto. ¿Deseas reemplazarlo por la clase pendiente?")) {
+    throw new Error("Se conservó tu borrador. Puedes volver al editor para terminarlo.");
+  }
+  upsertStudents([student]);
+  setSelectedStudent(student);
+  const processes = normalizeStudentProcesses(student);
+  const process = processes.find((item) => normalizeText(item.label || item.processLabel || item.detalle) === normalizeText(data.servicio)) ||
+    processes.find((item) => normalizeText(item.docente) === normalizeText(data.docente));
+  currentEditorProcessKey = process?.processKey || "";
+  if (!sameClass) resetDraftForContext({ mode: CONFIG.modes.individual, student });
+  updateDraft({
+    fechaClase: data.fecha, horaClase: data.hora || "",
+    docentes: [data.docente], docente: data.docente,
+    expectedClass: {
+      expectedDocId: String(data.expectedDocId || ""), fecha: data.fecha,
+      hora: data.hora || "", profesorKey: String(data.profesorKey || ""),
+      contadorClase: Number(data.contadorClase) || null,
+      ripRegistroId: String(data.ripRegistroId || ""), classLogKey: String(data.classLogKey || ""),
+      studentId: getStudentIdentity(student),
+    },
+  });
+  docentesTouched = true;
+  const url = new URL(window.location.href);
+  url.searchParams.delete("clasePendiente");
+  window.history.replaceState({}, "", url);
+  return { studentId: getStudentIdentity(student), mode: CONFIG.modes.individual, processKey: currentEditorProcessKey };
+}
+
+function pendingClassPayload(draft, studentIds) {
+  const expected = draft.expectedClass;
+  if (!expected || draft.fechaClase !== expected.fecha || normalizeClassTime(draft.horaClase) !== expected.hora || !studentIds.includes(expected.studentId)) return {};
+  return {
+    horaClase: expected.hora,
+    profesorKey: expected.profesorKey,
+    ripRegistroIds: expected.ripRegistroId ? [expected.ripRegistroId] : [],
+    classLogKeys: expected.classLogKey ? [expected.classLogKey] : [],
+    classCounters: { [expected.studentId]: expected.contadorClase },
+    expectedClassLogIds: expected.expectedDocId ? [expected.expectedDocId] : [],
+  };
 }

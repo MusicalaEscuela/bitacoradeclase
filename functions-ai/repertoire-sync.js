@@ -8,12 +8,16 @@ const list = value => (Array.isArray(value) ? value : typeof value === 'string' 
 function extractWorks(record = {}, ids = []) {
   const content = String(record.content || record.contenido || '');
   const section = content.match(/(?:^|\n)\s*COMPONENTE\s+(?:DE\s+)?OBRAS\s*:[ \t]*([\s\S]*?)(?=\n\s*(?:DOCENTE|TAREAS\s*\/\s*OBSERVACIONES|COMPONENTE[^:\n]*)\s*:|$)/i);
-  const works = [...list(record.componenteObras), ...list(section?.[1])];
+  const available = [...list(record.componenteObras), ...list(section?.[1])];
   for (const id of ids) {
     const override = record.studentOverrides?.[id];
-    if (override?.enabled === true) works.push(...list(override.componenteObras));
+    if (override?.enabled === true) available.push(...list(override.componenteObras));
   }
-  return [...new Map(works.filter(name => name.length <= 300 && key(name)).map(name => [key(name), name])).values()];
+  const selected = new Set(ids.flatMap(id => {
+    const names = Object.hasOwn(record.metadata?.repertoireSelections || {}, id) && record.metadata.repertoireSelections[id];
+    return Array.isArray(names) ? names.filter(name => typeof name === "string").map(key) : [];
+  }));
+  return [...new Map(available.filter(name => name.length <= 300 && selected.has(key(name))).map(name => [key(name), name])).values()];
 }
 
 function existingItems(data = {}) {
@@ -23,7 +27,7 @@ function existingItems(data = {}) {
     : item).filter(item => item && typeof item.nombre === 'string');
 }
 
-function mergeRepertoire(records, works, seen = [], date = '') {
+function mergeRepertoire(records, works, seen = [], date = '', processKey = '') {
   const items = [], names = new Set(), processed = new Set(seen), pending = [];
   for (const record of records) for (const item of existingItems(record)) {
     if (!names.has(key(item.nombre))) { names.add(key(item.nombre)); items.push(item); }
@@ -33,7 +37,7 @@ function mergeRepertoire(records, works, seen = [], date = '') {
     if (processed.has(id)) continue;
     if (names.has(key(name))) { processed.add(id); continue; }
     if (items.length >= 20) { pending.push(name); continue; }
-    items.push({ nombre:name, estado:'proceso', prioridad:'media', notas:'',
+    items.push({ nombre:name, ...(processKey ? {processKey} : {}), estado:'proceso', prioridad:'media', notas:'',
       fechaInicio:/^\d{4}-\d{2}-\d{2}$/.test(date) ? date : '', fechaLogro:'' });
     names.add(key(name)); processed.add(id);
   }
@@ -94,6 +98,7 @@ async function syncFromBitacoras(db, FieldValue, { bitacoraIds, studentId = '', 
     const snapshot = await db.collection('bitacoras').doc(id).get();
     if (!snapshot.exists) continue;
     const record = snapshot.data();
+    if (!Object.values(record.metadata?.repertoireSelections || {}).some(items => Array.isArray(items) && items.length)) continue;
     const participants = [...new Set([...(record.studentIds || []), record.studentId, record.primaryStudentId].filter(Boolean))];
     for (const participantId of studentId ? [studentId] : participants) {
       const result = await db.runTransaction(async tx => {
@@ -108,7 +113,9 @@ async function syncFromBitacoras(db, FieldValue, { bitacoraIds, studentId = '', 
         const ledgerRef = db.collection('bitacora_repertoire_sync').doc(canonicalId);
         const ledger = await tx.get(ledgerRef);
         const oldSeen = ledger.exists ? ledger.data().seen || [] : [];
-        const merged = mergeRepertoire([...refs.values()].map(v=>v.snap.data()),works,oldSeen,record.fechaClase);
+        const override = ids.map(id => record.studentOverrides?.[id]).find(value => value?.enabled === true && value.processKey);
+        const processKey = String(override?.processKey || record.process?.processKey || record.processKey || '').trim().slice(0, 300);
+        const merged = mergeRepertoire([...refs.values()].map(v=>v.snap.data()),works,oldSeen,record.fechaClase,processKey);
         const names = merged.items.map(item=>item.nombre);
         const payload = {repertorioProceso:merged.items,repertoireProgress:merged.items,repertorioEscogido:names,repertoire:names};
         const updated = [];

@@ -14,12 +14,12 @@ import {
   setStudentsList,
   setStudentsLoading,
   getSelectedStudentIds,
-} from "../state.js?v=20260815.2";
+} from "../state.js?v=20261205.1-obras";
 import {
   getStudents,
   getTeacherListStudents,
 } from "../api/students.api.js?v=20261021.1";
-import { getBitacorasByStudentIds } from "../api/bitacoras.api.js?v=20261013.1";
+import { getBitacorasByStudentIds } from "../api/bitacoras.api.js?v=20261118.1-edicion";
 import {
   getCachedStudentIdentityLinkRecords,
   listStudentIdentityLinkRecords,
@@ -170,7 +170,7 @@ async function ensureStudentsLoaded(payload = {}) {
       filterStudentIds(visibleStudents, state?.search?.query || "")
     );
     ensureInitialSelection(visibleStudents, state, payload);
-    await appendInactiveMatches(state?.search?.query || "", visibleStudents);
+    void appendInactiveMatches(state?.search?.query || "", visibleStudents);
     return;
   }
 
@@ -489,7 +489,6 @@ function bindViewEvents() {
 
   if (resultsContainer) {
     resultsContainer.addEventListener("click", handleResultsClick);
-    resultsContainer.addEventListener("keydown", handleResultsKeydown);
     resultsContainer.addEventListener("change", handleSelectionCheckboxChange);
   }
 
@@ -633,6 +632,7 @@ function handleResultsClick(event) {
   if (checkbox) return;
 
   const actionButton = event.target.closest("[data-student-action]");
+  if (!actionButton) return;
   const card = event.target.closest("[data-student-id]");
   if (!card) return;
 
@@ -640,7 +640,7 @@ function handleResultsClick(event) {
   const student = getStudentById(studentId);
   if (!student) return;
 
-  const action = actionButton?.dataset?.studentAction || "details";
+  const action = actionButton.dataset.studentAction;
   if (action === "identity-link") {
     openIdentityLinkModal(student);
     return;
@@ -658,23 +658,6 @@ function handleResultsClick(event) {
     return;
   }
 
-  openStudentModal(studentId);
-}
-
-function handleResultsKeydown(event) {
-  if (!isStudentSearchReady()) return;
-  const card = event.target.closest("[data-student-id]");
-  if (!card) return;
-
-  if (event.key !== "Enter" && event.key !== " ") return;
-
-  event.preventDefault();
-
-  const studentId = toStringSafe(card.dataset.studentId);
-  const student = getStudentById(studentId);
-  if (!student) return;
-
-  setSelectedStudent(student);
   openStudentModal(studentId);
 }
 
@@ -1024,7 +1007,6 @@ function renderStudentCard(student, isSelected = false, isChecked = false) {
       class="student-card ${isSelected ? "is-selected" : ""}"
       data-student-id="${escapeHtml(identity)}"
       role="listitem"
-      tabindex="0"
       aria-label="${escapeHtml(name)}"
     >
       <div class="student-card__selector">
@@ -1042,7 +1024,9 @@ function renderStudentCard(student, isSelected = false, isChecked = false) {
       <div class="student-card__body">
         <div class="student-card__top">
           <div class="student-card__identity">
-            <h3 class="student-card__name">${escapeHtml(name)}</h3>
+            <h3 class="student-card__name">
+              <button type="button" class="student-card__name-button" data-student-action="details" aria-haspopup="dialog">${escapeHtml(name)}</button>
+            </h3>
             <p class="student-card__document">${escapeHtml(documentValue)}</p>
           </div>
 
@@ -1078,13 +1062,6 @@ function renderStudentCard(student, isSelected = false, isChecked = false) {
         </button>`
             : ""
         }
-        <button
-          type="button"
-          class="btn btn--ghost btn--sm"
-          data-student-action="details"
-        >
-          Ver ficha
-        </button>
         <button
           type="button"
           class="btn btn--primary btn--sm"

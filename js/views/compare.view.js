@@ -10,9 +10,9 @@ import {
   removeSelectedStudentId,
   clearSelectedStudentIds,
   getSelectedStudentIds,
-} from "../state.js?v=20260815.2";
+} from "../state.js?v=20261205.1-obras";
 import { getStudents } from "../api/students.api.js?v=20261010.1";
-import { getBitacorasByStudentIds } from "../api/bitacoras.api.js?v=20261013.1";
+import { getBitacorasByStudentIds } from "../api/bitacoras.api.js?v=20261118.1-edicion";
 import {
   escapeHtml,
   formatDisplayDate,

@@ -33,7 +33,7 @@ import {
   getPlaneadorPostitsCollectionName,
 } from "../config.js?v=20261009.1";
 
-import { getCatalogs, getEmptyCatalogs } from "./catalogs.api.js";
+import { getCatalogs, getEmptyCatalogs } from "./catalogs.api.js?v=20261029.1";
 import {
   ARTES,
   createEmptyPlaneacion,

@@ -63,7 +63,7 @@ for (const role of ['admin', 'teacher']) {
     await expect(await save(id, items, email), 200, `${role} add ${i + 1}`);
   }
   items[19] = { ...items[19], nombre: 'Ñ🎵\nNombre', notas: 'N'.repeat(4000),
-    estado: 'lograda', fechaInicio: '2026-10-10', fechaLogro: '2026-10-11' };
+    processKey: 'musica-piano', estado: 'lograda', fechaInicio: '2026-10-10', fechaLogro: '2026-10-11' };
   await expect(await save(id, items, email), 200, `${role} edit at capacity`);
   await expect(await save(id, [...items, song(20)], email), 403, '21 songs denied');
   await expect(await save(id, [...items].reverse(), email), 200, 'reorder');
@@ -76,7 +76,7 @@ await seed('visible', valid);
 for (const role of ['admin', 'teacher']) {
   const email = `${role}@test.invalid`;
   for (const bad of [
-    { nombre: '' }, { nombre: 'x'.repeat(301) }, { nombre: 5 },
+    { processKey: 7 }, { processKey: 'x'.repeat(301) }, { nombre: '' }, { nombre: 'x'.repeat(301) }, { nombre: 5 },
     { estado: 'inventado' }, { prioridad: 'urgente' },
     { notas: 'x'.repeat(4001) }, { notas: {} }, { fechaInicio: '10/10/2026' },
     { fechaLogro: '2026-1-1' }, { fechaInicio: null }, { campoAjeno: 'no' },

@@ -390,6 +390,7 @@ function createEmptyDraft(overrides = {}) {
     studentKey: primaryId || studentKey || null,
     studentIds: normalizedStudentIds,
     studentRefs: normalizedStudentRefs,
+    expectedClass: isPlainObject(overrides.expectedClass) ? { ...overrides.expectedClass } : null,
     fechaClase: normalizeLocalDateInput(overrides.fechaClase),
     horaClase: normalizeClassTime(
       overrides.horaClase || overrides.hora || overrides.classTime || overrides.time
@@ -404,6 +405,10 @@ function createEmptyDraft(overrides = {}) {
     processKey: toStringSafe(overrides.processKey || overrides.processRef),
     pendingDocenteInput: toStringSafe(overrides.pendingDocenteInput),
     editingBitacoraId: toStringSafe(overrides.editingBitacoraId),
+    processSamplesInput: typeof overrides.processSamplesInput === "string" ? overrides.processSamplesInput : null,
+    metadata: isPlainObject(overrides.metadata) ? { ...overrides.metadata } : {},
+    initialDiagnosis: isPlainObject(overrides.initialDiagnosis) ? { ...overrides.initialDiagnosis } : null,
+    initialDiagnoses: isPlainObject(overrides.initialDiagnoses) ? structuredClone(overrides.initialDiagnoses) : {},
     archivos: Array.isArray(overrides.archivos)
       ? [...overrides.archivos]
       : Array.isArray(overrides.attachments)
@@ -733,12 +738,12 @@ function syncCompatibility(draftState) {
    CORE API
    ========================================================================== */
 
-function notify() {
+function notify(change = null) {
   const snapshot = getState();
 
   listeners.forEach((listener) => {
     try {
-      listener(snapshot);
+      listener(snapshot, change);
     } catch (error) {
       console.error("Error en listener de state:", error);
     }
@@ -821,7 +826,10 @@ export function setAppLoading(isLoading) {
 }
 
 export function setAppSaving(isSaving) {
-  patchSlice("app", { saving: Boolean(isSaving) });
+  const saving = Boolean(isSaving);
+  if (state.app.saving === saving) return;
+  state = { ...state, app: { ...state.app, saving } };
+  notify({ type: "appStatus" });
 }
 
 export function setAppError(error) {
@@ -831,7 +839,9 @@ export function setAppError(error) {
 }
 
 export function clearAppError() {
-  patchSlice("app", { error: null });
+  if (state.app.error === null) return;
+  state = { ...state, app: { ...state.app, error: null } };
+  notify({ type: "appStatus" });
 }
 
 /* ==========================================================================
@@ -1270,9 +1280,8 @@ export function addBitacoraForStudents(studentIds = [], bitacora) {
     ]);
   });
 
-  patchSlice("bitacoras", {
-    byStudentId,
-  });
+  state = { ...state, bitacoras: { ...state.bitacoras, byStudentId } };
+  notify({ type: "history" });
 }
 
 export function removeBitacoraForStudent(studentId, bitacoraId) {
@@ -1417,9 +1426,13 @@ export function updateDraft(partialDraft = {}, options = {}) {
       },
     };
   } else {
-    patchSlice("bitacoras", {
-      currentDraft: normalizedDraft,
-    });
+    // Solo cambió el borrador. No normalizar de nuevo el directorio completo
+    // ni todos los historiales para agregar una actividad o un integrante.
+    state = {
+      ...state,
+      bitacoras: { ...state.bitacoras, currentDraft: normalizedDraft },
+    };
+    notify({ type: "draft" });
   }
 
   persistCurrentDraft(normalizedDraft);
@@ -1428,9 +1441,8 @@ export function updateDraft(partialDraft = {}, options = {}) {
 export function resetDraft(overrides = {}) {
   const cleanDraft = createEmptyDraft(overrides);
 
-  patchSlice("bitacoras", {
-    currentDraft: cleanDraft,
-  });
+  state = { ...state, bitacoras: { ...state.bitacoras, currentDraft: cleanDraft } };
+  notify({ type: "draft" });
 
   removePersistedDraft(cleanDraft);
 }
@@ -1552,11 +1564,9 @@ export function addUploadedFiles(files = []) {
 }
 
 export function clearUploads() {
-  patchSlice("uploads", {
-    queue: [],
-    uploaded: [],
-    uploading: false,
-  });
+  if (!state.uploads.queue.length && !state.uploads.uploaded.length && !state.uploads.uploading) return;
+  state = { ...state, uploads: { queue: [], uploaded: [], uploading: false } };
+  notify({ type: "uploads" });
 }
 
 export function setUploading(isUploading) {

@@ -12,6 +12,8 @@ import {
   adaptPublishedGuitarCurriculum,
   adaptPublishedViolinCurriculum,
   adaptPublishedBateriaCurriculum,
+  adaptPublishedUkeleleCurriculum,
+  adaptPublishedExploracionCurriculum,
   MAP_PIANO_CURRICULUM_COLLECTION,
   MAP_PIANO_CURRICULUM_DOCUMENT,
 } from "../utils/map-piano-route.js";
@@ -35,6 +37,8 @@ let pianoCurriculumPromise = null;
 let guitarCurriculumPromise = null;
 let violinCurriculumPromise = null;
 let bateriaCurriculumPromise = null;
+let ukeleleCurriculumPromise = null;
+let exploracionCurriculumPromise = null;
 
 function createCurriculumError(message, extra = {}) {
   const error = new Error(message);
@@ -120,6 +124,28 @@ export async function getPublishedBateriaCurriculum(options = {}) {
     return adaptPublishedBateriaCurriculum(snapshot.data());
   })();
   try { return await bateriaCurriculumPromise; } catch (error) { bateriaCurriculumPromise = null; throw error; }
+}
+
+export async function getPublishedUkeleleCurriculum(options = {}) {
+  const forceReload = options?.forceReload === true;
+  if (ukeleleCurriculumPromise && !forceReload) return ukeleleCurriculumPromise;
+  ukeleleCurriculumPromise = (async () => {
+    const snapshot = await getDoc(doc(mapDb, MAP_PIANO_CURRICULUM_COLLECTION, "ukelele"));
+    if (!snapshot.exists()) throw createCurriculumError("La ruta publicada de Ukelele no está disponible en Mapa de Experiencias.", { code: "MAP_UKELELE_CURRICULUM_NOT_FOUND" });
+    return adaptPublishedUkeleleCurriculum(snapshot.data());
+  })();
+  try { return await ukeleleCurriculumPromise; } catch (error) { ukeleleCurriculumPromise = null; throw error; }
+}
+
+export async function getPublishedExploracionCurriculum(options = {}) {
+  const forceReload = options?.forceReload === true;
+  if (exploracionCurriculumPromise && !forceReload) return exploracionCurriculumPromise;
+  exploracionCurriculumPromise = (async () => {
+    const snapshot = await getDoc(doc(mapDb, MAP_PIANO_CURRICULUM_COLLECTION, "exploracion-en-musica"));
+    if (!snapshot.exists()) throw createCurriculumError("La ruta publicada de Exploración en Música no está disponible en Mapa de Experiencias.", { code: "MAP_EXPLORACION_CURRICULUM_NOT_FOUND" });
+    return adaptPublishedExploracionCurriculum(snapshot.data());
+  })();
+  try { return await exploracionCurriculumPromise; } catch (error) { exploracionCurriculumPromise = null; throw error; }
 }
 
 export function clearPublishedPianoCurriculumCache() {

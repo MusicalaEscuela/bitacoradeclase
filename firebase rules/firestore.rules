@@ -34,7 +34,10 @@ service cloud.firestore {
     }
 
     function accessIsActive() {
-      return profileData().get('active', true) != false;
+      let profile = profileData();
+      let expiry = profile.get('hubAccessExpiresAt', 0);
+      return profile.get('active', true) != false
+        && (expiry == 0 || request.time.toMillis() <= expiry);
     }
 
     function linkedStudentIds() {
@@ -349,7 +352,7 @@ service cloud.firestore {
 
     function isManagedMapProgress(data) {
       return data.managedByMap == true &&
-        data.routeTemplateId in ['mapa-piano', 'mapa-guitarra'];
+        data.routeTemplateId in ['mapa-piano', 'mapa-guitarra', 'mapa-ukelele', 'mapa-bajo', 'mapa-exploracion-en-musica'];
     }
 
     function validManagedMapProgress(progressId, data) {
@@ -359,7 +362,7 @@ service cloud.firestore {
         data.studentKey == data.studentId &&
         progressId == data.studentId + '__' + data.routeTemplateId &&
         ((data.routeTemplateId == 'mapa-piano' && data.progressEpoch == 'mapa-piano-20260815-v1') ||
-         (data.routeTemplateId == 'mapa-guitarra' && data.progressEpoch == 'mapa-guitarra-20260831-v1'));
+         (data.routeTemplateId == 'mapa-guitarra' && data.progressEpoch == 'mapa-guitarra-20260831-v1') || (data.routeTemplateId == 'mapa-bajo' && data.progressEpoch == 'mapa-bajo-20261120-v1') || (data.routeTemplateId == 'mapa-ukelele' && data.progressEpoch == 'mapa-ukelele-20261115-v1') || (data.routeTemplateId == 'mapa-exploracion-en-musica' && data.progressEpoch == 'mapa-exploracion-en-musica-20261115-v1'));
     }
 
     function keepsManagedMapProgressIdentity(progressId) {
@@ -570,8 +573,9 @@ service cloud.firestore {
       // matches exige strings y valida longitud/formato sin helpers repetidos.
       return item.keys().hasOnly([
           'nombre', 'estado', 'prioridad', 'notas',
-          'fechaInicio', 'fechaLogro'
+          'fechaInicio', 'fechaLogro', 'processKey'
         ]) &&
+        item.get('processKey', '').matches('(?s)^.{0,300}$') &&
         item.nombre.matches('(?s)^.{1,300}$') &&
         item.estado in ['quiere', 'proceso', 'lograda'] &&
         item.prioridad in ['alta', 'media', 'baja'] &&
@@ -588,68 +592,92 @@ service cloud.firestore {
       return items.size() <= index || validRepertoireItem(items[index]);
     }
 
+    // Solo reutiliza canciones ya almacenadas en el expediente academico
+    // del MISMO estudiante, acreditado por un vinculo de identidad confirmado.
+    // Se lee el estado anterior, nunca datos pendientes escritos por el cliente.
+    function linkedAcademicRepertoire() {
+      let linkPath = /databases/$(database)/documents/student_identity_links/$(resource.id);
+      let link = exists(linkPath) ? get(linkPath).data : {};
+      let academicId = link.get('academicRecordId', '');
+      let validLink = link.get('status', '') == 'confirmed' &&
+        link.get('canonicalStudentId', '') == resource.id &&
+        academicId is string && academicId.matches('^stu_.+') &&
+        link.get('linkedStudentIds', []).hasAll([resource.id, academicId]);
+      let academic = validLink && exists(/databases/$(database)/documents/students/$(academicId))
+        ? get(/databases/$(database)/documents/students/$(academicId)).data
+        : {};
+      return academic.get('canonicalStudentId', '') == resource.id &&
+        academic.get('identityLinkStatus', '') == 'confirmed' &&
+        academic.get('repertorioProceso', []) is list
+          ? academic.get('repertorioProceso', []) : [];
+    }
+
     function validRepertoirePayload(names, items) {
       // No reevaluar el contenido idéntico ya almacenado: con 4 canciones
       // el validador anterior excedía las 1000 expresiones. Cada canción
       // nueva o modificada sigue pasando por el contrato completo. Las listas
       // bilingües, nombres únicos, máximo 20, auditoría y permisos se conservan.
-      let changed = items.removeAll(resource.data.get('repertorioProceso', []));
+      // El espejo canonico puede reutilizar canciones del academico confirmado.
+      // Todo item realmente nuevo o modificado conserva la validacion completa.
+      let pending = items.removeAll(resource.data.get('repertorioProceso', []));
+      let changed = pending.size() > 1
+        ? pending.removeAll(linkedAcademicRepertoire()) : pending;
+      // Contadores y checks directos reducen el costo de evaluacion.
+      let count = items.size();
+      let changedCount = changed.size();
       return names is list &&
         items is list &&
         names.size() == items.size() &&
         items.size() <= 20 &&
         names.toSet().size() == names.size() &&
-        validRepertoireAt(names, items, 0) &&
-        validRepertoireAt(names, items, 1) &&
-        validRepertoireAt(names, items, 2) &&
-        validRepertoireAt(names, items, 3) &&
-        validRepertoireAt(names, items, 4) &&
-        validRepertoireAt(names, items, 5) &&
-        validRepertoireAt(names, items, 6) &&
-        validRepertoireAt(names, items, 7) &&
-        validRepertoireAt(names, items, 8) &&
-        validRepertoireAt(names, items, 9) &&
-        validRepertoireAt(names, items, 10) &&
-        validRepertoireAt(names, items, 11) &&
-        validRepertoireAt(names, items, 12) &&
-        validRepertoireAt(names, items, 13) &&
-        validRepertoireAt(names, items, 14) &&
-        validRepertoireAt(names, items, 15) &&
-        validRepertoireAt(names, items, 16) &&
-        validRepertoireAt(names, items, 17) &&
-        validRepertoireAt(names, items, 18) &&
-        validRepertoireAt(names, items, 19) &&
-        validChangedRepertoireAt(changed, 0) &&
-        validChangedRepertoireAt(changed, 1) &&
-        validChangedRepertoireAt(changed, 2) &&
-        validChangedRepertoireAt(changed, 3) &&
-        validChangedRepertoireAt(changed, 4) &&
-        validChangedRepertoireAt(changed, 5) &&
-        validChangedRepertoireAt(changed, 6) &&
-        validChangedRepertoireAt(changed, 7) &&
-        validChangedRepertoireAt(changed, 8) &&
-        validChangedRepertoireAt(changed, 9) &&
-        validChangedRepertoireAt(changed, 10) &&
-        validChangedRepertoireAt(changed, 11) &&
-        validChangedRepertoireAt(changed, 12) &&
-        validChangedRepertoireAt(changed, 13) &&
-        validChangedRepertoireAt(changed, 14) &&
-        validChangedRepertoireAt(changed, 15) &&
-        validChangedRepertoireAt(changed, 16) &&
-        validChangedRepertoireAt(changed, 17) &&
-        validChangedRepertoireAt(changed, 18) &&
-        validChangedRepertoireAt(changed, 19);
+        (count <= 0 || names[0] == items[0].nombre) &&
+        (count <= 1 || names[1] == items[1].nombre) &&
+        (count <= 2 || names[2] == items[2].nombre) &&
+        (count <= 3 || names[3] == items[3].nombre) &&
+        (count <= 4 || names[4] == items[4].nombre) &&
+        (count <= 5 || names[5] == items[5].nombre) &&
+        (count <= 6 || names[6] == items[6].nombre) &&
+        (count <= 7 || names[7] == items[7].nombre) &&
+        (count <= 8 || names[8] == items[8].nombre) &&
+        (count <= 9 || names[9] == items[9].nombre) &&
+        (count <= 10 || names[10] == items[10].nombre) &&
+        (count <= 11 || names[11] == items[11].nombre) &&
+        (count <= 12 || names[12] == items[12].nombre) &&
+        (count <= 13 || names[13] == items[13].nombre) &&
+        (count <= 14 || names[14] == items[14].nombre) &&
+        (count <= 15 || names[15] == items[15].nombre) &&
+        (count <= 16 || names[16] == items[16].nombre) &&
+        (count <= 17 || names[17] == items[17].nombre) &&
+        (count <= 18 || names[18] == items[18].nombre) &&
+        (count <= 19 || names[19] == items[19].nombre) &&
+        (changedCount <= 0 || validRepertoireItem(changed[0])) &&
+        (changedCount <= 1 || validRepertoireItem(changed[1])) &&
+        (changedCount <= 2 || validRepertoireItem(changed[2])) &&
+        (changedCount <= 3 || validRepertoireItem(changed[3])) &&
+        (changedCount <= 4 || validRepertoireItem(changed[4])) &&
+        (changedCount <= 5 || validRepertoireItem(changed[5])) &&
+        (changedCount <= 6 || validRepertoireItem(changed[6])) &&
+        (changedCount <= 7 || validRepertoireItem(changed[7])) &&
+        (changedCount <= 8 || validRepertoireItem(changed[8])) &&
+        (changedCount <= 9 || validRepertoireItem(changed[9])) &&
+        (changedCount <= 10 || validRepertoireItem(changed[10])) &&
+        (changedCount <= 11 || validRepertoireItem(changed[11])) &&
+        (changedCount <= 12 || validRepertoireItem(changed[12])) &&
+        (changedCount <= 13 || validRepertoireItem(changed[13])) &&
+        (changedCount <= 14 || validRepertoireItem(changed[14])) &&
+        (changedCount <= 15 || validRepertoireItem(changed[15])) &&
+        (changedCount <= 16 || validRepertoireItem(changed[16])) &&
+        (changedCount <= 17 || validRepertoireItem(changed[17])) &&
+        (changedCount <= 18 || validRepertoireItem(changed[18])) &&
+        (changedCount <= 19 || validRepertoireItem(changed[19]));
     }
 
     function validRepertoireUpdate() {
+      // Permite reintentos identicos; mantiene campos, espejos y auditoria.
       return changedStudentFieldsAreOnly([
           'repertorioEscogido', 'repertoire',
           'repertorioProceso', 'repertoireProgress',
           'updatedAt', 'updatedBy'
-        ]) &&
-        changedStudentFieldsInclude([
-          'repertorioEscogido', 'repertoire',
-          'repertorioProceso', 'repertoireProgress'
         ]) &&
         request.resource.data.repertorioEscogido ==
           request.resource.data.repertoire &&
@@ -698,6 +726,29 @@ service cloud.firestore {
     }
 
     match /students/{studentId} {
+      match /process_samples/{sampleId} {
+        function ownsGallery() {
+          let student = get(/databases/$(database)/documents/students/$(studentId)).data;
+          return isActiveStudent() && (
+            studentId in linkedStudentIds() ||
+            student.get('studentId', '') in linkedStudentIds() ||
+            student.get('studentKey', '') in linkedStudentIds() ||
+            student.get('estudianteId', '') in linkedStudentIds()
+          );
+        }
+
+        allow read: if isAdmin() || isTeacher() || ownsGallery();
+        allow create: if (isAdmin() || isTeacher()) &&
+          exists(/databases/$(database)/documents/students/$(studentId)) &&
+          request.resource.data.keys().hasAll(['title', 'url', 'createdAt']) &&
+          request.resource.data.keys().hasOnly(['title', 'url', 'createdAt']) &&
+          request.resource.data.title is string && request.resource.data.title.size() <= 120 &&
+          request.resource.data.url is string && request.resource.data.url.size() <= 2000 &&
+          request.resource.data.url.matches('https://[A-Za-z0-9.-]+(:[0-9]+)?([/?#][^ ]*)?') &&
+          request.resource.data.createdAt == request.time;
+        allow update, delete: if false;
+      }
+
       allow read: if isAdmin() || isTeacher() || studentOwnsStudentDoc();
 
       // Solo mutaciones pedagogicas exactas; identidad, estado y finanzas no

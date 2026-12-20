@@ -335,6 +335,8 @@ function normalizeRepertoireForWrite(repertoire = []) {
 
     byName.set(key, {
       nombre: rawName,
+      ...(normalizeScalar(item?.processKey || item?.process?.processKey)
+        ? { processKey: normalizeScalar(item?.processKey || item?.process?.processKey) } : {}),
       estado: status,
       prioridad: priority,
       notas: notes,
@@ -1074,7 +1076,7 @@ async function getStudentDocFromFirestore(studentRef) {
   if (hasConfirmedCanonicalLink) {
     const idsToResolve = Array.from(new Set([studentKey, ...linkedStudentIds]));
     const linkedSnapshots = await Promise.all(
-      idsToResolve.map((id) => getDoc(doc(db, STUDENTS_COLLECTION, id)))
+      idsToResolve.map((id) => id === studentKey ? snapshot : getDoc(doc(db, STUDENTS_COLLECTION, id)))
     );
     const linkedRecords = linkedSnapshots
       .filter((item) => item.exists())
